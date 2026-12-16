@@ -2,172 +2,158 @@ import pygame
 from pygame.locals import *
 from OpenGL.GL import *
 from OpenGL.GLU import *
-import math
-import time
-import threading
 import numpy as np
-import pyaudio
-import speech_recognition as sr
+import time
+import json
+import os
+import threading
+import math
 
-# --- CONFIGURATION ---
-WIDTH, HEIGHT = 800, 600
-SPHERE_RADIUS = 2
-RINGS = 30
-SECTORS = 30
+# --- ULTIMATE HARDWARE CONFIGURATION ---
+WIDTH, HEIGHT = 1024, 768
+STATE_FILE = "core_state.json"
 
-# Global variables for AI State
-current_volume = 0.0
-recognized_text = "Awaiting input..."
-is_listening = True
+# To hit your ~800MB - 1GB RAM target, we create a massive particle cloud
+# and pre-calculate 120 frames of animation.
+NUM_PARTICLES = 400_000 
+NUM_FRAMES = 120        
 
-# --- AUDIO & SPEECH THREAD ---
-def audio_listener():
-    """Listens to the microphone, calculates volume for the 3D pulse, and recognizes speech."""
-    global current_volume, recognized_text
+# Global AI States
+current_state = {
+    "status": "idle", 
+    "color": (0.1, 0.5, 1.0) # Default Jarvis Blue
+}
+
+def state_monitor():
+    """Watches your 40-feature JARVIS program for state changes."""
+    global current_state
+    if not os.path.exists(STATE_FILE):
+        with open(STATE_FILE, 'w') as f:
+            json.dump({"status": "idle", "color": [0.1, 0.5, 1.0]}, f)
+
+    last_modified = 0
+    while True:
+        try:
+            mod_time = os.path.getmtime(STATE_FILE)
+            if mod_time != last_modified:
+                last_modified = mod_time
+                with open(STATE_FILE, 'r') as f:
+                    new_state = json.load(f)
+                    current_state["status"] = new_state.get("status", "idle")
+                    current_state["color"] = new_state.get("color", [0.1, 0.5, 1.0])
+        except Exception:
+            pass
+        time.sleep(0.05)
+
+def precompute_particle_matrix():
+    """
+    This is where we eat 800MB of RAM to save your i3 CPU.
+    We pre-calculate 120 frames of a 400,000 point 3D fluid animation.
+    """
+    print(f"\n[SYSTEM] Allocating RAM for {NUM_PARTICLES} particles...")
+    print(f"[SYSTEM] Pre-computing {NUM_FRAMES} frames of 3D fluid dynamics...")
+    print("[SYSTEM] Please wait. CPU at maximum capacity for next 10-20 seconds...\n")
     
-    CHUNK = 1024
-    FORMAT = pyaudio.paInt16
-    CHANNELS = 1
-    RATE = 44100
+    # 1. Generate base sphere using Fibonacci lattice for perfectly even distribution
+    indices = np.arange(0, NUM_PARTICLES, dtype=float) + 0.5
+    phi = np.arccos(1 - 2 * indices / NUM_PARTICLES)
+    theta = math.pi * (1 + 5**0.5) * indices
     
-    p = pyaudio.PyAudio()
+    base_x = np.cos(theta) * np.sin(phi)
+    base_y = np.sin(theta) * np.sin(phi)
+    base_z = np.cos(phi)
     
-    try:
-        stream = p.open(format=FORMAT, channels=CHANNELS, rate=RATE, input=True, frames_per_buffer=CHUNK)
-        recognizer = sr.Recognizer()
-        mic = sr.Microphone()
+    # Create the massive RAM array: Shape (120, 400000, 3) -> ~576 MB of pure geometry + overhead
+    animation_frames = np.zeros((NUM_FRAMES, NUM_PARTICLES, 3), dtype=np.float32)
+    
+    # 2. Calculate the morphing animation
+    for frame in range(NUM_FRAMES):
+        time_val = (frame / NUM_FRAMES) * math.pi * 2 # Seamless loop
         
-        with mic as source:
-            recognizer.adjust_for_ambient_noise(source)
-            
-        print("[SYSTEM] Audio Interface Online. Speak to the Core.")
+        # Complex mathematical distortion (Sci-Fi Liquid Data Look)
+        noise_1 = np.sin(base_x * 5.0 + time_val) * 0.1
+        noise_2 = np.cos(base_y * 4.0 - time_val) * 0.1
+        pulse = np.sin(time_val * 2.0) * 0.05
         
-        while is_listening:
-            # 1. Volume analysis for 3D pulsing
-            data = np.frombuffer(stream.read(CHUNK, exception_on_overflow=False), dtype=np.int16)
-            peak = np.average(np.abs(data)) * 2
-            # Normalize volume to a manageable multiplier (0.0 to ~1.5)
-            current_volume = min(peak / 2000.0, 1.5) 
-            
-    except Exception as e:
-        print(f"[ERROR] Audio interface failed: {e}")
-        print("Running in simulation mode without audio reactivity.")
-    finally:
-        p.terminate()
+        displacement = 1.0 + noise_1 + noise_2 + pulse
+        
+        animation_frames[frame, :, 0] = base_x * displacement
+        animation_frames[frame, :, 1] = base_y * displacement
+        animation_frames[frame, :, 2] = base_z * displacement
+        
+        # Loading bar
+        if frame % 10 == 0:
+            print(f"> Formulating matrix: {int((frame/NUM_FRAMES)*100)}% complete")
 
-# --- 3D GEOMETRY GENERATION ---
-def generate_sphere(radius, rings, sectors):
-    """Generates the vertices and indices for a 3D wireframe sphere."""
-    vertices = []
-    indices = []
-    
-    R = 1.0 / (rings - 1)
-    S = 1.0 / (sectors - 1)
-    
-    for r in range(rings):
-        for s in range(sectors):
-            y = math.sin(-math.pi/2 + math.pi * r * R)
-            x = math.cos(2*math.pi * s * S) * math.sin(math.pi * r * R)
-            z = math.sin(2*math.pi * s * S) * math.sin(math.pi * r * R)
-            vertices.append((x * radius, y * radius, z * radius))
-            
-    for r in range(rings - 1):
-        for s in range(sectors - 1):
-            indices.append((r * sectors + s, r * sectors + (s + 1), (r + 1) * sectors + (s + 1), (r + 1) * sectors + s))
-            
-    return vertices, indices
+    print("> Formulating matrix: 100% complete")
+    print("\n[SYSTEM] Volumetric RAM Matrix Loaded successfully.")
+    return animation_frames
 
-# --- RENDERING ENGINE ---
-def draw_core(vertices, indices, time_val):
-    """Draws the morphing, audio-reactive 3D AI Core."""
-    glBegin(GL_LINES)
-    
-    # Base sci-fi orange/gold color (Like Jarvis turning into Ultron)
-    glColor3f(1.0, 0.6, 0.1) 
-    
-    for quad in indices:
-        for vertex_index in quad:
-            x, y, z = vertices[vertex_index]
-            
-            # THE MATH OF THE MORPHING:
-            # We use sine waves based on time, coordinates, and the microphone volume 
-            # to displace the vertices, creating that flowing, changing liquid-data look.
-            noise = math.sin(time_val * 3.0 + y * 5.0) * 0.1
-            noise += math.cos(time_val * 2.0 + x * 4.0) * 0.1
-            
-            # The louder you speak, the more the core expands and spikes
-            reactive_pulse = 1.0 + (current_volume * 0.5)
-            
-            # Apply transformations
-            final_x = x * reactive_pulse + (x * noise)
-            final_y = y * reactive_pulse + (y * noise)
-            final_z = z * reactive_pulse + (z * noise)
-            
-            # Dynamic color shifting based on audio intensity
-            if current_volume > 0.5:
-                glColor3f(0.2, 0.8, 1.0) # Shift to Cyan when talking loud
-            else:
-                glColor3f(1.0, 0.5 + noise, 0.0) # Normal state
-                
-            glVertex3f(final_x, final_y, final_z)
-            
-    glEnd()
-
-# --- MAIN LOOP ---
 def main():
-    global is_listening
     pygame.init()
     display = (WIDTH, HEIGHT)
     pygame.display.set_mode(display, DOUBLEBUF | OPENGL)
-    pygame.display.set_caption("A.I. Core Visualizer Prototype v1.0")
+    pygame.display.set_caption("J.A.R.V.I.S. Core Matrix - High Density Mode")
 
-    # Setup OpenGL Camera Perspective
     gluPerspective(45, (display[0] / display[1]), 0.1, 50.0)
-    glTranslatef(0.0, 0.0, -8)
+    glTranslatef(0.0, 0.0, -4.5)
 
-    # Generate the base geometry
-    vertices, indices = generate_sphere(SPHERE_RADIUS, RINGS, SECTORS)
+    # Enable Holographic Additive Blending
+    glEnable(GL_BLEND)
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+    
+    # Very tiny points to make it look like a solid, glowing cloud
+    glPointSize(1.0) 
 
-    # Start the audio listening thread in the background
-    audio_thread = threading.Thread(target=audio_listener)
-    audio_thread.daemon = True
-    audio_thread.start()
+    # --- ALLOCATE RAM ---
+    # This matrix holds the 800MB of data
+    frames_matrix = precompute_particle_matrix()
+
+    # Start link to your AI
+    threading.Thread(target=state_monitor, daemon=True).start()
 
     clock = pygame.time.Clock()
-    start_time = time.time()
+    frame_index = 0
 
-    print("\n[SYSTEM] UI Render Engine Online.")
-    print("[SYSTEM] Press ESC to shutdown.")
+    print("[SYSTEM] 3D Engine Online. Handing math processing over to RAM.")
 
     running = True
     while running:
         for event in pygame.event.get():
-            if event.type == pygame.QUIT:
+            if event.type == QUIT or (event.type == KEYDOWN and event.key == K_ESCAPE):
                 running = False
-            if event.type == KEYDOWN:
-                if event.key == K_ESCAPE:
-                    running = False
 
-        # Clear screen and depth buffer
+        glClearColor(0.0, 0.0, 0.05, 1.0)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
-        
-        # Calculate elapsed time for smooth animations
-        current_time = time.time() - start_time
 
-        # Rotate the core constantly
-        glRotatef(1, 1, 1, 0.5)
-        
-        # Draw the 3D object
-        draw_core(vertices, indices, current_time)
+        # 1. Get current color from your JARVIS state
+        r, g, b = current_state["color"]
+        glColor4f(r, g, b, 0.15) # 0.15 transparency makes the 400,000 points glow
 
-        # Update display
+        # 2. Rotate the entire core
+        glRotatef(0.5, 0, 1, 0)
+        glRotatef(0.2, 1, 0, 1)
+
+        # 3. Fetch the current pre-calculated frame directly from RAM
+        current_vertices = frames_matrix[frame_index]
+
+        # 4. Render 400,000 points instantly using OpenGL Vertex Arrays
+        glEnableClientState(GL_VERTEX_ARRAY)
+        glVertexPointer(3, GL_FLOAT, 0, current_vertices)
+        glDrawArrays(GL_POINTS, 0, NUM_PARTICLES)
+        glDisableClientState(GL_VERTEX_ARRAY)
+
+        # 5. Advance the animation loop
+        # If Jarvis is 'processing' or 'alert', play animation faster
+        if current_state["status"] in ["processing", "alert"]:
+            frame_index = (frame_index + 2) % NUM_FRAMES
+        else:
+            frame_index = (frame_index + 1) % NUM_FRAMES
+
         pygame.display.flip()
-        clock.tick(60) # Lock to 60 FPS
+        clock.tick(60)
 
-    # Cleanup
-    is_listening = False
     pygame.quit()
-    print("[SYSTEM] Engine shutdown complete.")
 
 if __name__ == "__main__":
     main()
