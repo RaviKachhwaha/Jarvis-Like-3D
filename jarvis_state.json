@@ -1,0 +1,10 @@
+{
+  "event": "idle",
+  "text": "SYSTEM ONLINE",
+  "_available_events": [
+    "idle",
+    "tts",
+    "stt",
+    "processing"
+  ]
+}
