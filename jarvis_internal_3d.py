@@ -1,30 +1,15 @@
 #!/usr/bin/env python3
 """
-J.A.R.V.I.S. INTERNAL 3D CYBERSPACE — Cinema VFX Edition (v1.1)
----------------------------------------------------------------
-Movie-realistic unlimited 3D metallic-glass cyberspace inspired by the
-Avengers: Age of Ultron digital data-city (Animal Logic VFX):
+J.A.R.V.I.S. Internal 3D — v1.0
+Standalone interactive 3D cyberspace renderer with live JSON/UDP control,
+non-blocking parallel folder-to-cube streaming, and multi-cube holographic playback.
 
-- Photorealistic procedural smoked-glass & brushed-titanium cube textures
-  (micro-circuitry, Stark data ledgers, blueprints, warm amber memory cores,
-  and specular glass reflections — zero flat untextured game polygons).
-- Truly unlimited 3D architectural canyon world streaming deterministic chunks
-  around your camera in all directions with cinema depth fog & anamorphic glare.
-- 100% ON-DEMAND holographic display (hidden by default until requested via JSON):
-    * Video playback across 4 to 12 joined metallic cubes (`video_path`)
-    * Image viewer on a single 3D glass-metal cube (`1`) or giant multi-cube wall (`2..12`)
-    * Crisp Stark holographic text readout on `1..12` cubes (`display_text`, `display_title`)
-    * On-demand live telemetry screen (`display_mode: "telemetry"`)
-    * Clean dismissal (`display_mode: "none"` or `clear_display: true`)
-- Strictly stationary by default (never moves, drifts, or rotates on its own).
-- Zero HUD/upper bar, zero keyboard controls, adaptive PC screen window.
-- Controlled live by mouse (Left-Drag rotate, Right/Middle-Drag pan, Scroll
-  fly/zoom) and `jarvis_internal_state.json` (or UDP 127.0.0.1:50556).
-
-Requirements:
-    pip install pygame PyOpenGL numpy psutil
-Optional (for local MP4/MOV/AVI video playback):
-    pip install opencv-python
+Controls (mouse only):
+  Left-Drag         Look around 360 degrees
+  Left-Click        Open a file cube (4-12 joined cubes + audio for videos)
+                    Click empty space to close an open screen
+  Right/Middle-Drag Pan / strafe
+  Mouse Wheel       Fly forward / backward through open space corridors
 """
 
 from __future__ import annotations
@@ -34,11 +19,23 @@ import hashlib
 import json
 import math
 import os
+import queue
+import re
+import zipfile
+import shutil
 import socket
+import subprocess
+import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+# Keep terminal clean and silence OpenCV/FFmpeg stderr noise before imports
+os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
+os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
+os.environ.setdefault("OPENCV_FFMPEG_LOGLEVEL", "-8")
 
 import numpy as np
 import psutil
@@ -54,12 +51,14 @@ from pygame.locals import (
     RESIZABLE,
     VIDEORESIZE,
 )
+
 from OpenGL.GL import (
     GL_ARRAY_BUFFER,
     GL_BLEND,
     GL_CLAMP_TO_EDGE,
     GL_COLOR_ARRAY,
     GL_COLOR_BUFFER_BIT,
+    GL_CULL_FACE,
     GL_DEPTH_BUFFER_BIT,
     GL_DEPTH_TEST,
     GL_EXP2,
@@ -78,8 +77,11 @@ from OpenGL.GL import (
     GL_NICEST,
     GL_ONE,
     GL_ONE_MINUS_SRC_ALPHA,
+    GL_POINTS,
+    GL_POINT_SMOOTH,
     GL_PROJECTION,
     GL_QUADS,
+    GL_REPEAT,
     GL_RGB,
     GL_RGBA,
     GL_SRC_ALPHA,
@@ -102,6 +104,7 @@ from OpenGL.GL import (
     glClearColor,
     glColor4f,
     glColorPointer,
+    glCopyTexImage2D,
     glCopyTexSubImage2D,
     glDeleteBuffers,
     glDeleteTextures,
@@ -123,9 +126,11 @@ from OpenGL.GL import (
     glLoadIdentity,
     glMatrixMode,
     glOrtho,
+    glPointSize,
     glPopMatrix,
     glPushMatrix,
     glRotatef,
+    glScalef,
     glTexCoord2f,
     glTexCoordPointer,
     glTexImage2D,
@@ -139,77 +144,114 @@ from OpenGL.GL import (
 )
 from OpenGL.GLU import gluPerspective
 
+try:
+    import cv2  # type: ignore
+
+    if hasattr(cv2, "utils") and hasattr(cv2.utils, "logging"):
+        cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_SILENT)
+    HAS_CV2 = True
+except Exception:
+    cv2 = None
+    HAS_CV2 = False
+
 MOUSEWHEEL_EVENT = getattr(pygame, "MOUSEWHEEL", None)
 
-STATE_FILE = "jarvis_internal_state.json"
+APP_VERSION = "1.0"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+STATE_FILE = os.path.join(SCRIPT_DIR, "jarvis_internal_state.json")
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 50556
 TARGET_FPS = 60
-DEFAULT_WINDOW_SCALE = 0.85
-MIN_WINDOW_WIDTH = 320
-MIN_WINDOW_HEIGHT = 240
 
-# Movie-accurate dark obsidian-steel & Stark-cyan themes:
-# (metallic_body_rgb, edge_glow_rgb, specular_hot_rgb, amber_accent_rgb, bg_fog_rgb)
-COLOR_THEMES: Dict[
-    str,
-    Tuple[
-        Tuple[float, float, float],
-        Tuple[float, float, float],
-        Tuple[float, float, float],
-        Tuple[float, float, float],
-        Tuple[float, float, float],
-    ],
-] = {
+MIN_WINDOW_WIDTH = 480
+MIN_WINDOW_HEIGHT = 320
+DEFAULT_WINDOW_SCALE = 0.78
+
+# Non-blocking parallel streaming budgets
+PARALLEL_BATCH_SIZE = 20          # 10-30 files prepared in parallel per wave
+LOADER_WORKERS = 3                # Background worker threads for disk/media prep
+MAX_GPU_UPLOADS_PER_FRAME = 2     # Keeps frame time locked at 60 FPS
+MAX_ACTIVE_VIDEO_DECODERS = 4     # Nearest N video cubes run live preview simultaneously
+DEFAULT_MEDIA_CUBE_RATIO = 0.48   # 30%-50% of world cubes display real folder file previews
+MAX_MEDIA_DRAW_DIST = 26.0        # Draw textured file previews across surrounding megablocks
+MAX_MEDIA_DRAW_CUBES = 96         # Hard cap on per-frame immediate textured cubes (prevents i3 hang!)
+MAX_VIDEO_UPDATES_PER_TICK = 2    # Max video frame uploads per frame to keep UI responsive
+
+VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".wmv", ".m4v", ".flv", ".mpg", ".mpeg", ".3gp"}
+MP4_LIKE_EXTS = {".mp4", ".mov", ".m4v"}
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".gif", ".tga", ".ico", ".tif", ".tiff"}
+AUDIO_EXTS = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".wma"}
+PDF_EXTS = {".pdf"}
+EXE_EXTS = {".exe", ".msi", ".dll", ".sys", ".com", ".app", ".apk", ".bin"}
+OFFICE_EXTS = {".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".odt", ".ods", ".odp", ".rtf", ".epub"}
+ARCHIVE_EXTS = {".zip", ".rar", ".7z", ".tar", ".gz", ".bz2", ".xz", ".iso"}
+TEXT_EXTS = {
+    ".txt", ".py", ".json", ".md", ".csv", ".log", ".html", ".htm", ".css",
+    ".js", ".ts", ".xml", ".yaml", ".yml", ".ini", ".cfg", ".toml", ".bat",
+    ".sh", ".ps1", ".c", ".cpp", ".h", ".java", ".sql", ".go", ".rs", ".php",
+}
+SKIP_FILENAMES = {
+    "jarvis_internal_state.json",
+    "jarvis_state.json",
+    "desktop.ini",
+    "thumbs.db",
+    ".ds_store",
+}
+
+# Color themes: (obsidian, primary_cyan, ice_highlight, warm_amber, atmospheric_bg)
+COLOR_THEMES: Dict[str, Tuple[Tuple[float, float, float], ...]] = {
     "stark_blue": (
-        (0.11, 0.21, 0.29),
-        (0.26, 0.78, 0.96),
-        (0.84, 0.97, 1.00),
-        (1.00, 0.56, 0.10),
-        (0.008, 0.018, 0.028),
+        (0.055, 0.135, 0.245),
+        (0.18, 0.78, 1.00),
+        (0.80, 0.97, 1.00),
+        (1.00, 0.62, 0.16),
+        (0.020, 0.058, 0.112),
     ),
-    "ice_blue": (
-        (0.14, 0.26, 0.36),
-        (0.42, 0.86, 1.00),
-        (0.90, 0.99, 1.00),
-        (0.96, 0.68, 0.24),
-        (0.010, 0.022, 0.036),
+    "ultron_ice": (
+        (0.065, 0.165, 0.265),
+        (0.28, 0.88, 1.00),
+        (0.86, 0.99, 1.00),
+        (1.00, 0.36, 0.18),
+        (0.022, 0.064, 0.120),
     ),
-    "cyan": (
-        (0.08, 0.24, 0.28),
-        (0.10, 0.88, 0.92),
-        (0.82, 1.00, 1.00),
-        (1.00, 0.54, 0.10),
-        (0.005, 0.020, 0.026),
+    "jarvis_gold": (
+        (0.155, 0.105, 0.045),
+        (1.00, 0.66, 0.18),
+        (1.00, 0.92, 0.72),
+        (0.24, 0.82, 1.00),
+        (0.052, 0.034, 0.014),
     ),
-    "gold": (
-        (0.28, 0.18, 0.08),
-        (1.00, 0.64, 0.14),
-        (1.00, 0.95, 0.78),
-        (0.32, 0.82, 1.00),
-        (0.018, 0.011, 0.004),
+    "ultron_crimson": (
+        (0.155, 0.048, 0.068),
+        (1.00, 0.24, 0.22),
+        (1.00, 0.78, 0.74),
+        (0.24, 0.84, 1.00),
+        (0.054, 0.016, 0.022),
+    ),
+    "vibranium_violet": (
+        (0.115, 0.068, 0.195),
+        (0.68, 0.34, 1.00),
+        (0.92, 0.80, 1.00),
+        (0.24, 0.88, 1.00),
+        (0.034, 0.018, 0.070),
+    ),
+    "emerald_matrix": (
+        (0.038, 0.145, 0.105),
+        (0.16, 0.96, 0.64),
+        (0.76, 1.00, 0.90),
+        (1.00, 0.74, 0.22),
+        (0.012, 0.052, 0.040),
     ),
 }
 
-GLOW_LEVEL_PRESETS: Dict[str, Tuple[float, bool]] = {
-    "OFF": (0.0, False),
-    "LOW": (0.28, False),
-    "MEDIUM": (0.56, True),
-    "HIGH": (0.88, True),
-    "ULTRA": (1.30, True),
+GLOW_LEVEL_PRESETS: Dict[str, Tuple[float, float]] = {
+    "OFF": (0.00, 0.00),
+    "LOW": (0.35, 0.45),
+    "MEDIUM": (0.72, 0.74),
+    "HIGH": (1.10, 1.05),
+    "ULTRA": (1.55, 1.45),
 }
 
-GLOW_THICKNESS_PRESETS: Dict[str, float] = {
-    "THIN": 0.45,
-    "LOW": 0.55,
-    "MEDIUM": 0.75,
-    "NORMAL": 0.75,
-    "HIGH": 1.15,
-    "THICK": 1.40,
-    "ULTRA": 1.85,
-}
-
-# Clean cube layouts from single cube (1) up to 12 joined metallic cubes
 DISPLAY_CUBE_GRIDS: Dict[int, Tuple[int, int]] = {
     1: (1, 1),
     2: (2, 1),
@@ -223,60 +265,39 @@ DISPLAY_CUBE_GRIDS: Dict[int, Tuple[int, int]] = {
 _UNIT_CUBE_CORNERS = np.array(
     [
         [-0.5, -0.5, -0.5],
-        [0.5, -0.5, -0.5],
-        [0.5, 0.5, -0.5],
-        [-0.5, 0.5, -0.5],
-        [-0.5, -0.5, 0.5],
-        [0.5, -0.5, 0.5],
-        [0.5, 0.5, 0.5],
-        [-0.5, 0.5, 0.5],
+        [+0.5, -0.5, -0.5],
+        [+0.5, +0.5, -0.5],
+        [-0.5, +0.5, -0.5],
+        [-0.5, -0.5, +0.5],
+        [+0.5, -0.5, +0.5],
+        [+0.5, +0.5, +0.5],
+        [-0.5, +0.5, +0.5],
     ],
     dtype=np.float32,
 )
 
-# 6 faces -> 12 triangles = 36 vertices
 _CUBE_TRI_IDX = np.array(
     [
-        4, 5, 6, 4, 6, 7,  # +Z front
-        1, 0, 3, 1, 3, 2,  # -Z back
-        5, 1, 2, 5, 2, 6,  # +X right
-        0, 4, 7, 0, 7, 3,  # -X left
-        7, 6, 2, 7, 2, 3,  # +Y top
-        0, 1, 5, 0, 5, 4,  # -Y bottom
+        4, 5, 6, 4, 6, 7,
+        1, 0, 3, 1, 3, 2,
+        5, 1, 2, 5, 2, 6,
+        0, 4, 7, 0, 7, 3,
+        7, 6, 2, 7, 2, 3,
+        0, 1, 5, 0, 5, 4,
     ],
     dtype=np.int32,
 )
 
-# Base per-face UV coordinates for 6 faces (36 vertices)
-_FACE_UV = np.array([[0, 0], [1, 0], [1, 1], [0, 0], [1, 1], [0, 1]], dtype=np.float32)
-_CUBE_BASE_UV = np.tile(_FACE_UV, (6, 1))
-
-_CUBE_EDGE_IDX = np.array(
-    [
-        0, 1, 1, 2, 2, 3, 3, 0,
-        4, 5, 5, 6, 6, 7, 7, 4,
-        0, 4, 1, 5, 2, 6, 3, 7,
-    ],
-    dtype=np.int32,
+_FACE_UV = np.array(
+    [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 0.0]],
+    dtype=np.float32,
 )
-
-# Studio-lit brushed obsidian-titanium directional shading
-_METALLIC_FACE_SHADE = np.array([1.06, 0.44, 0.78, 0.66, 1.38, 0.30], dtype=np.float32)
+_CUBE_BASE_UV = np.tile(_FACE_UV, (6, 1)).astype(np.float32)
+_METALLIC_FACE_SHADE = np.array([1.08, 0.62, 0.90, 0.56, 1.18, 0.42], dtype=np.float32)
 
 
 def clamp(v: float, lo: float, hi: float) -> float:
     return lo if v < lo else (hi if v > hi else v)
-
-
-def lerp(a: float, b: float, t: float) -> float:
-    return a + (b - a) * t
-
-
-def next_pow2(n: int) -> int:
-    p = 1
-    while p < n:
-        p <<= 1
-    return p
 
 
 def _parse_bool(val: Any) -> Optional[bool]:
@@ -294,86 +315,201 @@ def _parse_bool(val: Any) -> Optional[bool]:
 
 
 def detect_screen_window_size(scale: float = DEFAULT_WINDOW_SCALE) -> Tuple[int, int]:
-    sc = clamp(float(scale), 0.30, 1.0)
+    scale = clamp(float(scale), 0.35, 0.96)
     try:
         info = pygame.display.Info()
         sw = int(getattr(info, "current_w", 0) or 0)
         sh = int(getattr(info, "current_h", 0) or 0)
         if sw >= MIN_WINDOW_WIDTH and sh >= MIN_WINDOW_HEIGHT:
-            return max(MIN_WINDOW_WIDTH, int(sw * sc)), max(MIN_WINDOW_HEIGHT, int(sh * sc))
+            w = max(MIN_WINDOW_WIDTH, int(sw * scale))
+            h = max(MIN_WINDOW_HEIGHT, int(sh * scale))
+            return (min(w, sw - 24), min(h, sh - 64))
     except Exception:
         pass
-    return 960, 600
+    return (1120, 680)
 
 
-# ============================================================================
-# 1. PROCEDURAL CINEMA METALLIC-GLASS CUBE TEXTURE ATLAS (512x512, 4 VARIANTS)
-# ============================================================================
+def _format_file_size(num_bytes: int) -> str:
+    if num_bytes < 1024:
+        return f"{num_bytes} B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024.0:.1f} KB"
+    if num_bytes < 1024 * 1024 * 1024:
+        return f"{num_bytes / (1024.0 * 1024.0):.1f} MB"
+    return f"{num_bytes / (1024.0 * 1024.0 * 1024.0):.2f} GB"
 
 
-def create_cinema_cube_atlas_texture(theme: str = "stark_blue") -> int:
+def is_readable_video_file(file_path: str) -> bool:
+    """Validates ISO BMFF moov atom before OpenCV opens MP4/MOV files."""
+    try:
+        if not os.path.isfile(file_path):
+            return False
+        size = os.path.getsize(file_path)
+        if size < 512:
+            return False
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext in MP4_LIKE_EXTS:
+            with open(file_path, "rb") as f:
+                pos = 0
+                has_moov = False
+                steps = 0
+                while pos + 8 <= size and steps < 64:
+                    f.seek(pos)
+                    hdr = f.read(8)
+                    if len(hdr) < 8:
+                        break
+                    box_size = int.from_bytes(hdr[:4], "big")
+                    box_type = hdr[4:8]
+                    if box_type == b"moov":
+                        has_moov = True
+                        break
+                    if box_size == 1:
+                        ext_hdr = f.read(8)
+                        if len(ext_hdr) < 8:
+                            break
+                        box_size = int.from_bytes(ext_hdr, "big")
+                    elif box_size == 0:
+                        break
+                    if box_size < 8:
+                        break
+                    pos += box_size
+                    steps += 1
+                if not has_moov:
+                    return False
+        return True
+    except OSError:
+        return False
+
+
+def create_cube_atlas_texture(theme: str = "stark_blue") -> int:
     """
-    Generates a 512x512 2x2 texture atlas of movie-realistic smoked-glass &
-    brushed-titanium data cubes (matching Age of Ultron cyberspace frames):
-      (0,0): Smoked dark glass + brushed steel bevel + studio reflection streak
-      (1,0): Stark data-ledger cube (horizontal glowing micro-code striations)
-      (0,1): Schematic / holographic radar-circuitry glass cube
-      (1,1): Warm fiery J.A.R.V.I.S. amber-gold internal memory core cube
+    Synthesizes a 1024x1024 4x4 atlas of thick optical-crystal & brushed-chrome
+    cube tiles with recessed internal glass depth, directional specular bevels,
+    chrome corner brackets, frosted luminous cores, and micro-data ledgers.
     """
-    body_rgb, edge_rgb, hot_rgb, amber_rgb, _ = COLOR_THEMES.get(theme, COLOR_THEMES["stark_blue"])
-    sz = 512
-    half = 256
+    obs, teal, ice, amber, _ = COLOR_THEMES.get(theme, COLOR_THEMES["stark_blue"])
+    obs_v = np.array(obs, dtype=np.float32)
+    teal_v = np.array(teal, dtype=np.float32)
+    ice_v = np.array(ice, dtype=np.float32)
+    amber_v = np.array(amber, dtype=np.float32)
+
+    sz = 1024
+    cell = 256
     atlas = np.zeros((sz, sz, 4), dtype=np.uint8)
-    rng = np.random.default_rng(77119)
+    yy, xx = np.mgrid[0:cell, 0:cell].astype(np.float32)
+    u = xx / float(cell)
+    v = yy / float(cell)
+    edge_d = np.minimum(np.minimum(u, 1.0 - u), np.minimum(v, 1.0 - v))
 
-    yy, xx = np.mgrid[0:half, 0:half].astype(np.float32)
-    u = xx / float(half - 1)
-    v = yy / float(half - 1)
+    # Realistic directional metallic bevels + recessed optical glass depth frame
+    top_left_bevel = ((u < 0.018) | (v < 0.018)).astype(np.float32)
+    bot_right_bevel = ((u > 0.982) | (v > 0.982)).astype(np.float32)
+    inner_recess = ((edge_d >= 0.045) & (edge_d < 0.068)).astype(np.float32)
+    deep_cavity = (edge_d >= 0.068).astype(np.float32)
+    fresnel_rim = np.exp(-((edge_d - 0.025) ** 2) / 0.0012)
 
-    # Shared brushed titanium metallic micro-grain + glossy diagonal glass reflection
-    brushed = 0.88 + 0.12 * np.sin(yy * 1.9 + rng.uniform(-0.2, 0.2, size=(half, 1)))
-    spec_diag = np.exp(-((u * 0.72 + v * 0.55 - 0.68) ** 2) * 34.0) * 0.38
-    edge_dist = np.minimum(np.minimum(u, 1.0 - u), np.minimum(v, 1.0 - v))
-    bevel_outer = (edge_dist < 0.032).astype(np.float32)
-    bevel_inner = ((edge_dist >= 0.032) & (edge_dist < 0.052)).astype(np.float32)
-    corner_mark = (((u < 0.12) | (u > 0.88)) & ((v < 0.12) | (v > 0.88)) & (edge_dist < 0.065)).astype(np.float32)
+    # Subtle brushed chrome corner brackets
+    near_u = np.minimum(u, 1.0 - u)
+    near_v = np.minimum(v, 1.0 - v)
+    corner_l = (((near_u < 0.09) & (near_v < 0.028)) | ((near_v < 0.09) & (near_u < 0.028))).astype(np.float32)
 
-    def _fill_tile(tx: int, ty: int, base_c: Tuple[float, float, float], glow_c: Tuple[float, float, float], pattern: np.ndarray, alpha_base: float) -> None:
-        img = np.zeros((half, half, 4), dtype=np.float32)
-        for ch in range(3):
-            glass = base_c[ch] * brushed * (0.52 + 0.35 * (1.0 - edge_dist))
-            pat = glow_c[ch] * pattern
-            rim = hot_rgb[ch] * (bevel_outer * 0.78 + corner_mark * 0.55 + spec_diag * 0.72)
-            inner_rim = glow_c[ch] * bevel_inner * 0.32
-            img[:, :, ch] = np.clip(glass + pat + rim + inner_rim, 0.0, 1.0)
-        img[:, :, 3] = np.clip(alpha_base + bevel_outer * 0.35 + pattern * 0.25 + spec_diag * 0.20, 0.55, 0.98)
-        atlas[ty * half : (ty + 1) * half, tx * half : (tx + 1) * half, :] = (img * 255.0).astype(np.uint8)
+    # Dual anamorphic glass reflection sweeps
+    spec_band = np.exp(-((u * 0.78 + v * 0.62 - 0.54) ** 2) / 0.018)
+    spec_band2 = np.exp(-((u * 0.65 - v * 0.75 + 0.14) ** 2) / 0.008)
+    radial = np.sqrt((u - 0.5) ** 2 + (v - 0.5) ** 2)
+    rng = np.random.default_rng(778899)
 
-    # Tile (0,0): Dark smoked obsidian glass + fine subtle hex/circuit grid
-    grid0 = (((xx.astype(np.int32) % 24) == 0) | ((yy.astype(np.int32) % 24) == 0)).astype(np.float32) * 0.16
-    inner_box = ((edge_dist > 0.14) & (edge_dist < 0.155)).astype(np.float32) * 0.30
-    _fill_tile(0, 0, body_rgb, edge_rgb, grid0 + inner_box, 0.82)
+    def _paint(tx: int, ty: int, idx: int) -> None:
+        img = np.zeros((cell, cell, 4), dtype=np.float32)
+        base_grad = (0.50 + 0.50 * (1.0 - v * 0.62) + 0.24 * spec_band)[:, :, None]
 
-    # Tile (1,0): Stark horizontal micro-code / server telemetry ledger lines
-    row_mask = ((yy.astype(np.int32) % 9) < 3).astype(np.float32)
-    row_len = rng.uniform(0.25, 0.92, size=(half // 9 + 1, 1))
-    row_len_img = np.repeat(row_len, 9, axis=0)[:half, :]
-    bars = row_mask * ((u > 0.10) & (u < row_len_img)).astype(np.float32) * 0.55
-    ticks = (((xx.astype(np.int32) % 16) < 2) & ((yy.astype(np.int32) % 18) < 4)).astype(np.float32) * 0.35
-    _fill_tile(1, 0, body_rgb, edge_rgb, bars + ticks, 0.84)
+        if idx in (0, 1, 2, 3):
+            # Thick smoked obsidian-chrome optical glass block with recessed inner server core
+            img[:, :, :3] = obs_v * (0.68 + 0.62 * base_grad)
+            img[:, :, :3] *= (1.0 - 0.24 * deep_cavity[:, :, None])
+            img[:, :, :3] += teal_v * (0.18 * spec_band[:, :, None] + 0.08 * spec_band2[:, :, None])
+            img[:, :, :3] += teal_v * (0.14 * fresnel_rim[:, :, None])
+            bay_x = (np.abs(((u * (3 + idx)) % 1.0) - 0.5) > 0.468).astype(np.float32)
+            bay_y = (np.abs(((v * (4 + (idx % 2) * 2)) % 1.0) - 0.5) > 0.468).astype(np.float32)
+            seam = np.clip(bay_x + bay_y, 0.0, 1.0) * deep_cavity
+            img[:, :, :3] *= (1.0 - 0.44 * seam[:, :, None])
+            img[:, :, :3] += teal_v * (0.11 * seam[:, :, None])
+            grain = rng.uniform(-0.014, 0.014, size=(cell, 1, 1)).astype(np.float32)
+            img[:, :, :3] = np.clip(img[:, :, :3] + grain, 0.0, 1.0)
+            img[:, :, :3] *= (1.0 - 0.35 * inner_recess[:, :, None])
+            img[:, :, :3] += (ice_v * 0.32 + teal_v * 0.20) * top_left_bevel[:, :, None]
+            img[:, :, :3] += ice_v * 0.20 * corner_l[:, :, None]
+            img[:, :, :3] *= (1.0 - 0.55 * bot_right_bevel[:, :, None])
+            img[:, :, 3] = 1.0
 
-    # Tile (0,1): Holographic blueprint / concentric iris-schematic cube
-    dx, dy = u - 0.5, v - 0.5
-    rr = np.sqrt(dx * dx + dy * dy)
-    circ = (np.exp(-np.abs(rr - 0.28) * 55.0) + np.exp(-np.abs(rr - 0.16) * 65.0)) * 0.65
-    cross = ((np.abs(dx) < 0.008) | (np.abs(dy) < 0.008)).astype(np.float32) * (rr < 0.36).astype(np.float32) * 0.32
-    _fill_tile(0, 1, body_rgb, edge_rgb, circ + cross, 0.83)
+        elif idx in (4, 5, 6, 7):
+            # Suspended internal micro-code ledger inside dark optical glass
+            img[:, :, :3] = obs_v * (0.58 + 0.42 * base_grad) * (1.0 - 0.22 * deep_cavity[:, :, None])
+            img[:, :, :3] += teal_v * (0.14 * spec_band[:, :, None] + 0.12 * fresnel_rim[:, :, None])
+            for row in range(24, cell - 24, 6 if idx % 2 == 0 else 8):
+                if rng.random() < 0.80:
+                    x0 = int(rng.integers(22, 46))
+                    x1 = int(rng.integers(x0 + 26, cell - 22))
+                    bright = float(rng.uniform(0.32, 0.88))
+                    col = ice_v if rng.random() < 0.24 else teal_v
+                    img[row : row + 2, x0:x1, :3] = np.clip(img[row : row + 2, x0:x1, :3] + col * bright, 0.0, 1.0)
+            img[15:18, 22 : cell - 22, :3] = np.clip(img[15:18, 22 : cell - 22, :3] + teal_v * 0.68, 0.0, 1.0)
+            img[:, :, :3] *= (1.0 - 0.32 * inner_recess[:, :, None])
+            img[:, :, :3] += (ice_v * 0.34 + teal_v * 0.22) * top_left_bevel[:, :, None]
+            img[:, :, :3] += ice_v * 0.18 * corner_l[:, :, None]
+            img[:, :, :3] *= (1.0 - 0.52 * bot_right_bevel[:, :, None])
+            img[:, :, 3] = 1.0
 
-    # Tile (1,1): Warm fiery J.A.R.V.I.S. amber-gold memory core cube
-    amber_bands = np.exp(-((v - 0.5) ** 2) * 18.0) * (0.45 + 0.45 * np.sin(yy * 0.65) ** 2)
-    amber_stripes = (((yy.astype(np.int32) % 6) < 2) & (u > 0.12) & (u < 0.88)).astype(np.float32) * 0.55
-    amber_body = (amber_rgb[0] * 0.28, amber_rgb[1] * 0.22, amber_rgb[2] * 0.12)
-    _fill_tile(1, 1, amber_body, amber_rgb, np.clip(amber_bands + amber_stripes * 0.5, 0.0, 1.0), 0.88)
+        elif idx in (8, 9, 10):
+            # Luminous frosted ice-white / cyan optical memory cubes (lens-flare drivers)
+            core_glow = np.exp(-(radial ** 2) / (0.26 + 0.05 * (idx - 8)))
+            img[:, :, :3] = teal_v * 0.46 + ice_v * (0.64 * core_glow[:, :, None])
+            img[:, :, :3] += np.array([0.26, 0.30, 0.34], dtype=np.float32) * (core_glow[:, :, None] ** 2)
+            sub_grid = ((np.abs(((u * 6.0) % 1.0) - 0.5) > 0.465) | (np.abs(((v * 6.0) % 1.0) - 0.5) > 0.465)).astype(np.float32)
+            img[:, :, :3] *= (1.0 - 0.14 * sub_grid[:, :, None])
+            img[:, :, :3] += ice_v * 0.22 * top_left_bevel[:, :, None]
+            img[:, :, :3] *= (1.0 - 0.28 * bot_right_bevel[:, :, None])
+            img[:, :, 3] = 1.0
+
+        elif idx in (11, 12):
+            # Holographic radial schematic glass block
+            img[:, :, :3] = obs_v * (0.68 + 0.40 * base_grad) + teal_v * (0.16 * spec_band[:, :, None] + 0.12 * fresnel_rim[:, :, None])
+            ring1 = np.exp(-((radial - 0.30) ** 2) / 0.00040)
+            ring2 = np.exp(-((radial - 0.17) ** 2) / 0.00030)
+            cross = ((np.abs(u - 0.5) < 0.005) | (np.abs(v - 0.5) < 0.005)).astype(np.float32) * (radial < 0.36)
+            img[:, :, :3] += teal_v * (0.88 * ring1[:, :, None] + 0.72 * ring2[:, :, None] + 0.38 * cross[:, :, None])
+            img[:, :, :3] += ice_v * 0.30 * top_left_bevel[:, :, None]
+            img[:, :, :3] += ice_v * 0.20 * corner_l[:, :, None]
+            img[:, :, :3] *= (1.0 - 0.50 * bot_right_bevel[:, :, None])
+            img[:, :, 3] = 1.0
+
+        elif idx in (13, 14):
+            # Warm fiery-amber optical memory core
+            core_glow = np.exp(-(radial ** 2) / 0.23)
+            img[:, :, :3] = amber_v * (0.34 + 0.76 * core_glow[:, :, None])
+            img[:, :, :3] += np.array([1.0, 0.92, 0.72], dtype=np.float32) * (0.42 * (core_glow[:, :, None] ** 2))
+            for row in range(28, cell - 28, 12):
+                if rng.random() < 0.65:
+                    x0 = int(rng.integers(24, 58))
+                    x1 = int(rng.integers(x0 + 28, cell - 24))
+                    img[row : row + 2, x0:x1, :3] = np.clip(img[row : row + 2, x0:x1, :3] + 0.38, 0.0, 1.0)
+            img[:, :, :3] += np.array([1.0, 0.85, 0.55], dtype=np.float32) * 0.28 * top_left_bevel[:, :, None]
+            img[:, :, :3] *= (1.0 - 0.42 * bot_right_bevel[:, :, None])
+            img[:, :, 3] = 1.0
+
+        else:
+            # Crimson archive anomaly core
+            core_glow = np.exp(-(radial ** 2) / 0.23)
+            crim = np.array([1.0, 0.22, 0.16], dtype=np.float32)
+            img[:, :, :3] = crim * (0.28 + 0.66 * core_glow[:, :, None])
+            img[:, :, :3] += np.array([1.0, 0.62, 0.52], dtype=np.float32) * 0.26 * top_left_bevel[:, :, None]
+            img[:, :, :3] *= (1.0 - 0.46 * bot_right_bevel[:, :, None])
+            img[:, :, 3] = 1.0
+
+        atlas[ty * cell : (ty + 1) * cell, tx * cell : (tx + 1) * cell, :] = (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
+
+    for idx in range(16):
+        _paint(idx % 4, idx // 4, idx)
 
     tex_id = int(glGenTextures(1))
     glBindTexture(GL_TEXTURE_2D, tex_id)
@@ -386,151 +522,343 @@ def create_cinema_cube_atlas_texture(theme: str = "stark_blue") -> int:
     return tex_id
 
 
-# ============================================================================
-# 2. UNLIMITED ARCHITECTURAL DATA-CANYON CHUNK WORLD
-# ============================================================================
+class HorizonBackdrop:
+    """360-degree atmospheric horizon dome centered on the camera so distant corridors never end in black."""
+
+    def __init__(self, theme: str = "stark_blue") -> None:
+        self.theme = theme
+        self.tex_id: int = 0
+        self.verts, self.uvs = self._build_sphere_mesh(radius=185.0, stacks=18, slices=32)
+
+    @staticmethod
+    def _build_sphere_mesh(radius: float, stacks: int, slices: int) -> Tuple[np.ndarray, np.ndarray]:
+        vs: List[List[float]] = []
+        ts: List[List[float]] = []
+        for i in range(stacks):
+            v0 = i / float(stacks)
+            v1 = (i + 1) / float(stacks)
+            phi0 = (v0 - 0.5) * math.pi
+            phi1 = (v1 - 0.5) * math.pi
+            c0, s0 = math.cos(phi0), math.sin(phi0)
+            c1, s1 = math.cos(phi1), math.sin(phi1)
+            for j in range(slices):
+                u0 = j / float(slices)
+                u1 = (j + 1) / float(slices)
+                th0 = u0 * 2.0 * math.pi
+                th1 = u1 * 2.0 * math.pi
+                p00 = [radius * c0 * math.cos(th0), radius * s0, radius * c0 * math.sin(th0)]
+                p10 = [radius * c0 * math.cos(th1), radius * s0, radius * c0 * math.sin(th1)]
+                p11 = [radius * c1 * math.cos(th1), radius * s1, radius * c1 * math.sin(th1)]
+                p01 = [radius * c1 * math.cos(th0), radius * s1, radius * c1 * math.sin(th0)]
+                vs.extend([p00, p11, p10, p00, p01, p11])
+                ts.extend([[u0, v0], [u1, v1], [u1, v0], [u0, v0], [u0, v1], [u1, v1]])
+        return np.ascontiguousarray(vs, dtype=np.float32), np.ascontiguousarray(ts, dtype=np.float32)
+
+    def _build_texture(self) -> int:
+        _, teal, ice, amber, bg = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
+        teal_v = np.array(teal, dtype=np.float32)
+        ice_v = np.array(ice, dtype=np.float32)
+        amber_v = np.array(amber, dtype=np.float32)
+        bg_v = np.array(bg, dtype=np.float32)
+
+        w, h = 1024, 512
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        u = xx / float(w)
+        v = yy / float(h)
+        horiz = np.exp(-((v - 0.5) ** 2) / 0.068)
+        soft_dome = np.exp(-((v - 0.5) ** 2) / 0.26)
+
+        img = np.zeros((h, w, 3), dtype=np.float32)
+        img[:, :, :] = bg_v[None, None, :] * (0.95 + 0.90 * soft_dome[:, :, None])
+        img += teal_v[None, None, :] * (0.24 * horiz[:, :, None])
+
+        shafts = (
+            0.5
+            + 0.5 * np.sin(u * 2.0 * math.pi * 12.0 + 0.6)
+            * np.sin(u * 2.0 * math.pi * 29.0 + 1.9)
+        )
+        img += teal_v[None, None, :] * (0.11 * (shafts ** 2)[:, :, None] * horiz[:, :, None])
+
+        rng = np.random.default_rng(424242)
+        for _ in range(1450):
+            cx = int(rng.integers(0, w))
+            cy = int(clamp(rng.normal(h * 0.5, h * 0.21), 10, h - 11))
+            bw = int(rng.integers(2, 12))
+            bh = int(rng.integers(2, 12))
+            x0, x1 = max(0, cx - bw), min(w, cx + bw)
+            y0, y1 = max(0, cy - bh), min(h, cy + bh)
+            roll = rng.random()
+            if roll < 0.14:
+                col = amber_v * float(rng.uniform(0.22, 0.48))
+            elif roll < 0.44:
+                col = ice_v * float(rng.uniform(0.20, 0.42))
+            else:
+                col = teal_v * float(rng.uniform(0.14, 0.34))
+            img[y0:y1, x0:x1, :] = np.clip(img[y0:y1, x0:x1, :] + col[None, None, :], 0.0, 1.0)
+
+        grid_x = (np.abs(((u * 96.0) % 1.0) - 0.5) > 0.475).astype(np.float32)
+        grid_y = (np.abs(((v * 48.0) % 1.0) - 0.5) > 0.475).astype(np.float32)
+        grid = np.clip(grid_x + grid_y, 0.0, 1.0) * (0.06 * soft_dome)
+        img = np.clip(img + teal_v[None, None, :] * grid[:, :, None], 0.0, 1.0)
+
+        tex = int(glGenTextures(1))
+        glBindTexture(GL_TEXTURE_2D, tex)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB, GL_UNSIGNED_BYTE, (img * 255.0).astype(np.uint8))
+        glBindTexture(GL_TEXTURE_2D, 0)
+        return tex
+
+    def ensure_texture(self) -> None:
+        if not self.tex_id:
+            self.tex_id = self._build_texture()
+
+    def set_theme(self, theme: str) -> None:
+        if theme in COLOR_THEMES and theme != self.theme:
+            self.release()
+            self.theme = theme
+
+    def release(self) -> None:
+        if self.tex_id:
+            try:
+                glDeleteTextures([self.tex_id])
+            except Exception:
+                pass
+            self.tex_id = 0
+
+    def draw(self, cam_x: float, cam_y: float, cam_z: float) -> None:
+        self.ensure_texture()
+        glPushMatrix()
+        glTranslatef(cam_x, cam_y, cam_z)
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glDisable(GL_FOG)
+        glDisable(GL_DEPTH_TEST)
+        glDepthMask(False)
+        glDisable(GL_BLEND)
+        glDisable(GL_CULL_FACE)
+        glDisableClientState(GL_COLOR_ARRAY)
+        glEnable(GL_TEXTURE_2D)
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY)
+        glBindTexture(GL_TEXTURE_2D, self.tex_id)
+        glColor4f(1.0, 1.0, 1.0, 1.0)
+        glVertexPointer(3, GL_FLOAT, 0, self.verts)
+        glTexCoordPointer(2, GL_FLOAT, 0, self.uvs)
+        glDrawArrays(GL_TRIANGLES, 0, len(self.verts))
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY)
+        glDisable(GL_TEXTURE_2D)
+        glEnableClientState(GL_COLOR_ARRAY)
+        glDepthMask(True)
+        glEnable(GL_DEPTH_TEST)
+        glEnable(GL_FOG)
+        glPopMatrix()
 
 
-class CinemaCyberspaceChunk:
-    """Dense multi-scale textured metallic-glass server canyon sector (matches movie stills)."""
+class CyberspaceSector:
+    """Single 3D sector packing dense cube clusters around open fly-through space corridors."""
 
     def __init__(self, key: Tuple[int, int, int], chunk_size: float, theme: str) -> None:
         self.key = key
         self.solid_v = np.zeros((0, 3), dtype=np.float32)
         self.solid_uv = np.zeros((0, 2), dtype=np.float32)
         self.solid_c = np.zeros((0, 4), dtype=np.float32)
-        self.edge_v = np.zeros((0, 3), dtype=np.float32)
-        self.edge_c = np.zeros((0, 4), dtype=np.float32)
         self.rail_v = np.zeros((0, 3), dtype=np.float32)
         self.rail_c = np.zeros((0, 4), dtype=np.float32)
+        self.dust_v = np.zeros((0, 3), dtype=np.float32)
+        self.dust_c = np.zeros((0, 4), dtype=np.float32)
+        self.pulse_base = np.zeros((0, 3), dtype=np.float32)
+        self.pulse_dir = np.zeros((0, 3), dtype=np.float32)
+        self.pulse_phase = np.zeros((0,), dtype=np.float32)
+        self.pulse_c = np.zeros((0, 4), dtype=np.float32)
+        # Architectural cube slots across all 360° walls/ceiling/floor for real file previews
+        self.media_slots: List[Tuple[float, float, float, float, float, float, int]] = []
 
         self.vbo_sv: Optional[int] = None
         self.vbo_suv: Optional[int] = None
         self.vbo_sc: Optional[int] = None
-        self.vbo_ev: Optional[int] = None
-        self.vbo_ec: Optional[int] = None
         self.vbo_rv: Optional[int] = None
         self.vbo_rc: Optional[int] = None
         self._build(key, chunk_size, theme)
 
     def _build(self, key: Tuple[int, int, int], chunk_size: float, theme: str) -> None:
         gx, gy, gz = key
-        h = hashlib.blake2b(f"{gx}:{gy}:{gz}:ultron_cyberspace_v11".encode("utf-8"), digest_size=8).digest()
+        h = hashlib.blake2b(f"{gx}:{gy}:{gz}:sector_v1".encode("utf-8"), digest_size=8).digest()
         seed = int.from_bytes(h, "little") & 0xFFFFFFFF
         rng = np.random.default_rng(seed)
 
-        _, edge_rgb, hot_rgb, amber_rgb, _ = COLOR_THEMES.get(theme, COLOR_THEMES["stark_blue"])
-        edge_arr = np.array(edge_rgb, dtype=np.float32)
-        hot_arr = np.array(hot_rgb, dtype=np.float32)
+        _, teal_rgb, ice_rgb, amber_rgb, _ = COLOR_THEMES.get(theme, COLOR_THEMES["stark_blue"])
+        teal_arr = np.array(teal_rgb, dtype=np.float32)
+        ice_arr = np.array(ice_rgb, dtype=np.float32)
         amber_arr = np.array(amber_rgb, dtype=np.float32)
 
         ox, oy, oz = gx * chunk_size, gy * chunk_size, gz * chunk_size
         sv_list: List[np.ndarray] = []
         suv_list: List[np.ndarray] = []
         sc_list: List[np.ndarray] = []
-        ev_list: List[np.ndarray] = []
-        ec_list: List[np.ndarray] = []
         rv_list: List[np.ndarray] = []
         rc_list: List[np.ndarray] = []
 
-        # Build 4 dense architectural cube-towers / data-clusters per chunk (instead of sparse random boxes!)
-        for cl_idx in range(4):
-            # Cluster anchor snapped to architectural canyon lanes
-            ax = ox + float(rng.uniform(-0.42, 0.42)) * chunk_size
-            ay = oy + float(rng.uniform(-0.42, 0.42)) * chunk_size
-            az = oz + float(rng.uniform(-0.42, 0.42)) * chunk_size
-            is_amber_cluster = (cl_idx == 3) and (rng.random() < 0.22)
+        corridor_half = chunk_size * 0.185
+        octant_offset = chunk_size * 0.335
+        octant_spread = chunk_size * 0.165
 
-            # Pack 11 multi-scale cubes tightly around each tower anchor
-            for _ in range(11):
-                cx = round((ax + float(rng.normal(0.0, 0.58))) / 0.28) * 0.28
-                cy = round((ay + float(rng.normal(0.0, 0.68))) / 0.28) * 0.28
-                cz = round((az + float(rng.normal(0.0, 0.58))) / 0.28) * 0.28
+        tile_weights = np.array(
+            [
+                0.13, 0.13, 0.11, 0.10,
+                0.10, 0.09, 0.08, 0.07,
+                0.045, 0.035, 0.030,
+                0.025, 0.020,
+                0.018, 0.012,
+                0.005,
+            ],
+            dtype=np.float64,
+        )
+        tile_weights /= tile_weights.sum()
 
-                # Keep central viewing corridor clean for on-demand holographic displays
-                if abs(cx) < 2.35 and abs(cy) < 1.65 and -1.8 < cz < 4.8:
-                    continue
+        media_slots_local: List[Tuple[float, float, float, float, float, float, int]] = []
 
-                # Wide cinematic scale mix: micro data-nodes, medium server blocks, glossy monoliths
-                tier = float(rng.random())
-                if tier < 0.45:
-                    base = float(rng.uniform(0.10, 0.22))
-                elif tier < 0.82:
-                    base = float(rng.uniform(0.24, 0.44))
-                else:
-                    base = float(rng.uniform(0.48, 0.82))
+        def _append_cube(cx: float, cy: float, cz: float, dx: float, dy: float, dz: float, tile_id: int) -> None:
+            # Register ~40% of medium/large architectural cubes everywhere as file-preview slots
+            min_dim = min(dx, dy, dz)
+            if min_dim >= 0.22:
+                slot_h = int.from_bytes(
+                    hashlib.blake2b(f"{cx:.2f}:{cy:.2f}:{cz:.2f}:slot".encode("utf-8"), digest_size=4).digest(),
+                    "little",
+                )
+                if (slot_h % 100) < int(DEFAULT_MEDIA_CUBE_RATIO * 100):
+                    media_slots_local.append((cx, cy, cz, dx, dy, dz, slot_h))
+                    return  # Rendered cleanly with live folder file texture instead of atlas
+            center = np.array([cx, cy, cz], dtype=np.float32)
+            dims = np.array([dx, dy, dz], dtype=np.float32)
+            corners = (_UNIT_CUBE_CORNERS * dims[np.newaxis, :] + center[np.newaxis, :]).astype(np.float32)
+            tx, ty = tile_id % 4, tile_id // 4
+            uv = _CUBE_BASE_UV * 0.244 + np.array([tx * 0.25 + 0.003, ty * 0.25 + 0.003], dtype=np.float32)
+            sv_list.append(corners[_CUBE_TRI_IDX])
+            suv_list.append(uv)
 
-                sx = base * float(rng.choice([1.0, 1.0, 1.0, 1.45]))
-                sy = base * float(rng.choice([1.0, 1.0, 0.55, 1.75]))
-                sz = base * float(rng.choice([1.0, 1.0, 1.0, 1.35]))
+            fc = np.empty((36, 4), dtype=np.float32)
+            is_emissive = tile_id in (8, 9, 10, 13, 14)
+            sheen = float(rng.uniform(0.96, 1.24)) if is_emissive else float(rng.uniform(0.76, 1.12))
+            for f_i in range(6):
+                sh = clamp(float(_METALLIC_FACE_SHADE[f_i]) * sheen, 0.26, 1.28)
+                if is_emissive:
+                    sh = max(sh, 0.88)
+                fc[f_i * 6 : (f_i + 1) * 6, :3] = sh
+                fc[f_i * 6 : (f_i + 1) * 6, 3] = 1.0
+            sc_list.append(fc)
 
-                center = np.array([cx, cy, cz], dtype=np.float32)
-                dims = np.array([sx, sy, sz], dtype=np.float32)
-                corners = (_UNIT_CUBE_CORNERS * dims[np.newaxis, :] + center[np.newaxis, :]).astype(np.float32)
+        for sx_sign in (-1.0, 1.0):
+            for sy_sign in (-1.0, 1.0):
+                for sz_sign in (-1.0, 1.0):
+                    bx = ox + sx_sign * octant_offset
+                    by = oy + sy_sign * octant_offset
+                    bz = oz + sz_sign * octant_offset
 
-                # Choose texture tile from 2x2 cinema atlas
-                if is_amber_cluster and rng.random() < 0.65:
-                    tx, ty = 1, 1  # Warm J.A.R.V.I.S. amber-gold memory cube
-                    edge_col = amber_arr
-                else:
-                    tile_pick = int(rng.choice([0, 0, 1, 2]))
-                    tx, ty = tile_pick % 2, tile_pick // 2
-                    edge_col = hot_arr if rng.random() < 0.18 else edge_arr
+                    for c_i in range(11):
+                        lx = round((bx + float(rng.uniform(-octant_spread, octant_spread))) / 0.28) * 0.28
+                        ly = round((by + float(rng.uniform(-octant_spread, octant_spread))) / 0.28) * 0.28
+                        lz = round((bz + float(rng.uniform(-octant_spread, octant_spread))) / 0.28) * 0.28
 
-                uv = _CUBE_BASE_UV * 0.492 + np.array([tx * 0.5 + 0.004, ty * 0.5 + 0.004], dtype=np.float32)
-                sv_list.append(corners[_CUBE_TRI_IDX])
-                suv_list.append(uv)
+                        if c_i <= 1:
+                            base = float(rng.uniform(0.84, 1.38))
+                        elif c_i <= 5:
+                            base = float(rng.uniform(0.42, 0.78))
+                        else:
+                            base = float(rng.uniform(0.18, 0.36))
 
-                # Directional studio metallic shading modulates the high-res glass-steel texture
-                fc = np.empty((36, 4), dtype=np.float32)
-                sheen = float(rng.uniform(0.84, 1.16))
-                for f_i in range(6):
-                    sh = clamp(float(_METALLIC_FACE_SHADE[f_i]) * sheen, 0.28, 1.15)
-                    fc[f_i * 6 : (f_i + 1) * 6, :3] = sh
-                    fc[f_i * 6 : (f_i + 1) * 6, 3] = 0.94
-                sc_list.append(fc)
+                        dx = base * float(rng.choice([1.0, 1.0, 1.0, 1.40]))
+                        dy = base * float(rng.choice([1.0, 1.0, 0.72, 1.65]))
+                        dz = base * float(rng.choice([1.0, 1.0, 1.0, 1.38]))
 
-                # Crisp razor-sharp specular bevel edges (subtler so texture shines through!)
-                ev_list.append(corners[_CUBE_EDGE_IDX])
-                ec = np.empty((24, 4), dtype=np.float32)
-                ec[:, :3] = np.clip(edge_col * float(rng.uniform(0.85, 1.12)), 0.0, 1.0)
-                ec[:, 3] = 0.62 if tier < 0.45 else 0.78
-                ec_list.append(ec)
+                        clear_x = abs(lx - ox) - dx * 0.5
+                        clear_y = abs(ly - oy) - dy * 0.5
+                        clear_z = abs(lz - oz) - dz * 0.5
+                        if clear_x < corridor_half and clear_y < corridor_half:
+                            continue
+                        if clear_y < corridor_half and clear_z < corridor_half:
+                            continue
+                        if clear_x < corridor_half and clear_z < corridor_half:
+                            continue
 
-        # Architectural fiber-optic light conduits & horizontal data-streams
+                        _append_cube(lx, ly, lz, dx, dy, dz, int(rng.choice(16, p=tile_weights)))
+
+        if (gx + gy + gz) % 2 == 0 and (gx, gy, gz) != (0, 0, 0):
+            for _ in range(4):
+                sy_s = float(rng.choice([-1.0, 1.0]))
+                lx = ox + float(rng.uniform(-chunk_size * 0.36, chunk_size * 0.36))
+                ly = oy + sy_s * (corridor_half + float(rng.uniform(0.95, 2.20)))
+                lz = oz + float(rng.uniform(-chunk_size * 0.36, chunk_size * 0.36))
+                dx = float(rng.uniform(0.55, 1.15))
+                dy = float(rng.uniform(0.40, 0.75))
+                dz = float(rng.uniform(0.55, 1.15))
+                if abs(ly - oy) - dy * 0.5 > corridor_half:
+                    _append_cube(lx, ly, lz, dx, dy, dz, int(rng.choice(16, p=tile_weights)))
+
+        p_bases: List[np.ndarray] = []
+        p_dirs: List[np.ndarray] = []
+        p_phases: List[float] = []
+        p_cols: List[np.ndarray] = []
+
         for _ in range(10):
-            axis = int(rng.choice([0, 0, 1, 2]))
+            axis = int(rng.choice([0, 1, 1, 2]))
             p0 = np.array(
                 [
-                    ox + float(rng.uniform(-0.46, 0.46)) * chunk_size,
-                    oy + float(rng.uniform(-0.46, 0.46)) * chunk_size,
-                    oz + float(rng.uniform(-0.46, 0.46)) * chunk_size,
+                    ox + float(rng.choice([-1.0, 1.0])) * octant_offset,
+                    oy + float(rng.choice([-1.0, 1.0])) * octant_offset,
+                    oz + float(rng.choice([-1.0, 1.0])) * octant_offset,
                 ],
                 dtype=np.float32,
             )
-            p0 = np.round(p0 / 0.56) * 0.56
-            if abs(p0[0]) < 2.2 and abs(p0[1]) < 1.6 and -1.8 < p0[2] < 4.8:
-                continue
+            span = float(rng.uniform(2.8, 8.0)) * float(rng.choice([-1.0, 1.0]))
             p1 = p0.copy()
-            p1[axis] += float(rng.uniform(1.5, 6.2)) * float(rng.choice([-1.0, 1.0]))
+            p1[axis] += span
             rv_list.append(np.vstack([p0, p1]))
+            is_amber = rng.random() < 0.14
             rc = np.empty((2, 4), dtype=np.float32)
-            col = amber_arr if rng.random() < 0.12 else edge_arr
-            rc[:, :3] = col
-            rc[0, 3] = 0.36
-            rc[1, 3] = 0.05
+            rc[:, :3] = amber_arr if is_amber else teal_arr
+            rc[0, 3] = 0.24
+            rc[1, 3] = 0.03
             rc_list.append(rc)
+
+            # Traveling optical light packet along this fiber-optic canyon rail
+            dvec = np.zeros(3, dtype=np.float32)
+            dvec[axis] = span
+            p_bases.append(p0)
+            p_dirs.append(dvec)
+            p_phases.append(float(rng.uniform(0.0, 1.0)))
+            pc = np.empty(4, dtype=np.float32)
+            pc[:3] = amber_arr if is_amber else ice_arr
+            pc[3] = 0.72
+            p_cols.append(pc)
+
+        n_dust = 14
+        dv = np.empty((n_dust, 3), dtype=np.float32)
+        dv[:, 0] = ox + rng.uniform(-chunk_size * 0.48, chunk_size * 0.48, size=n_dust)
+        dv[:, 1] = oy + rng.uniform(-chunk_size * 0.48, chunk_size * 0.48, size=n_dust)
+        dv[:, 2] = oz + rng.uniform(-chunk_size * 0.48, chunk_size * 0.48, size=n_dust)
+        dc = np.empty((n_dust, 4), dtype=np.float32)
+        for i in range(n_dust):
+            dc[i, :3] = amber_arr if rng.random() < 0.15 else (ice_arr if rng.random() < 0.45 else teal_arr)
+            dc[i, 3] = float(rng.uniform(0.18, 0.46))
+        self.dust_v = np.ascontiguousarray(dv, dtype=np.float32)
+        self.dust_c = np.ascontiguousarray(dc, dtype=np.float32)
+
+        if p_bases:
+            self.pulse_base = np.ascontiguousarray(p_bases, dtype=np.float32)
+            self.pulse_dir = np.ascontiguousarray(p_dirs, dtype=np.float32)
+            self.pulse_phase = np.ascontiguousarray(p_phases, dtype=np.float32)
+            self.pulse_c = np.ascontiguousarray(p_cols, dtype=np.float32)
 
         if sv_list:
             self.solid_v = np.ascontiguousarray(np.vstack(sv_list), dtype=np.float32)
             self.solid_uv = np.ascontiguousarray(np.vstack(suv_list), dtype=np.float32)
             self.solid_c = np.ascontiguousarray(np.vstack(sc_list), dtype=np.float32)
-        if ev_list:
-            self.edge_v = np.ascontiguousarray(np.vstack(ev_list), dtype=np.float32)
-            self.edge_c = np.ascontiguousarray(np.vstack(ec_list), dtype=np.float32)
         if rv_list:
             self.rail_v = np.ascontiguousarray(np.vstack(rv_list), dtype=np.float32)
             self.rail_c = np.ascontiguousarray(np.vstack(rc_list), dtype=np.float32)
+        self.media_slots = media_slots_local
 
     def upload(self) -> None:
         self.release()
@@ -546,8 +874,6 @@ class CinemaCyberspaceChunk:
             self.vbo_sv = _up(self.solid_v)
             self.vbo_suv = _up(self.solid_uv)
             self.vbo_sc = _up(self.solid_c)
-            self.vbo_ev = _up(self.edge_v)
-            self.vbo_ec = _up(self.edge_c)
             self.vbo_rv = _up(self.rail_v)
             self.vbo_rc = _up(self.rail_c)
             glBindBuffer(GL_ARRAY_BUFFER, 0)
@@ -555,15 +881,15 @@ class CinemaCyberspaceChunk:
             self.release()
 
     def release(self) -> None:
-        bufs = [b for b in (self.vbo_sv, self.vbo_suv, self.vbo_sc, self.vbo_ev, self.vbo_ec, self.vbo_rv, self.vbo_rc) if b is not None]
+        bufs = [b for b in (self.vbo_sv, self.vbo_suv, self.vbo_sc, self.vbo_rv, self.vbo_rc) if b is not None]
         if bufs:
             try:
                 glDeleteBuffers(len(bufs), bufs)
             except Exception:
                 pass
-        self.vbo_sv = self.vbo_suv = self.vbo_sc = self.vbo_ev = self.vbo_ec = self.vbo_rv = self.vbo_rc = None
+        self.vbo_sv = self.vbo_suv = self.vbo_sc = self.vbo_rv = self.vbo_rc = None
 
-    def draw_textured_solids(self) -> None:
+    def draw_solids(self) -> None:
         if len(self.solid_v) == 0:
             return
         if self.vbo_sv is not None and self.vbo_suv is not None and self.vbo_sc is not None:
@@ -575,55 +901,63 @@ class CinemaCyberspaceChunk:
             glColorPointer(4, GL_FLOAT, 0, ctypes.c_void_p(0))
             glBindBuffer(GL_ARRAY_BUFFER, 0)
         else:
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
             glVertexPointer(3, GL_FLOAT, 0, self.solid_v)
             glTexCoordPointer(2, GL_FLOAT, 0, self.solid_uv)
             glColorPointer(4, GL_FLOAT, 0, self.solid_c)
         glDrawArrays(GL_TRIANGLES, 0, len(self.solid_v))
 
-    def _draw_lines(self, vp: Optional[int], vc: Optional[int], ap: np.ndarray, ac: np.ndarray) -> None:
-        if len(ap) == 0:
+    def draw_rails(self) -> None:
+        if len(self.rail_v) == 0:
             return
-        if vp is not None and vc is not None:
-            glBindBuffer(GL_ARRAY_BUFFER, vp)
+        if self.vbo_rv is not None and self.vbo_rc is not None:
+            glBindBuffer(GL_ARRAY_BUFFER, self.vbo_rv)
             glVertexPointer(3, GL_FLOAT, 0, ctypes.c_void_p(0))
-            glBindBuffer(GL_ARRAY_BUFFER, vc)
+            glBindBuffer(GL_ARRAY_BUFFER, self.vbo_rc)
             glColorPointer(4, GL_FLOAT, 0, ctypes.c_void_p(0))
             glBindBuffer(GL_ARRAY_BUFFER, 0)
         else:
-            glVertexPointer(3, GL_FLOAT, 0, ap)
-            glColorPointer(4, GL_FLOAT, 0, ac)
-        glDrawArrays(GL_LINES, 0, len(ap))
+            glBindBuffer(GL_ARRAY_BUFFER, 0)
+            glVertexPointer(3, GL_FLOAT, 0, self.rail_v)
+            glColorPointer(4, GL_FLOAT, 0, self.rail_c)
+        glDrawArrays(GL_LINES, 0, len(self.rail_v))
 
-    def draw_edges_and_rails(self, glow_thick: float, dual_pass: bool) -> None:
-        glLineWidth(clamp(1.15 * (0.7 + 0.3 * glow_thick), 1.0, 2.4))
-        self._draw_lines(self.vbo_ev, self.vbo_ec, self.edge_v, self.edge_c)
-        if dual_pass:
-            glLineWidth(clamp(2.4 * glow_thick, 1.3, 4.2))
-            self._draw_lines(self.vbo_ev, self.vbo_ec, self.edge_v, self.edge_c)
-        glLineWidth(1.0)
-        self._draw_lines(self.vbo_rv, self.vbo_rc, self.rail_v, self.rail_c)
+    def draw_dust_and_pulses(self, now_t: float) -> None:
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        if len(self.dust_v) > 0:
+            glVertexPointer(3, GL_FLOAT, 0, self.dust_v)
+            glColorPointer(4, GL_FLOAT, 0, self.dust_c)
+            glDrawArrays(GL_POINTS, 0, len(self.dust_v))
+        if len(self.pulse_base) > 0:
+            t = ((self.pulse_phase + now_t * 0.22) % 1.0)[:, np.newaxis]
+            pts = np.ascontiguousarray(self.pulse_base + self.pulse_dir * t, dtype=np.float32)
+            glVertexPointer(3, GL_FLOAT, 0, pts)
+            glColorPointer(4, GL_FLOAT, 0, self.pulse_c)
+            glDrawArrays(GL_POINTS, 0, len(pts))
 
 
-class UnlimitedCyberspaceWorld:
-    """Streams dense textured metallic-glass canyon chunks seamlessly around any camera position."""
+class CyberspaceWorld:
+    """Streams a full 360-degree sphere of sectors around the camera with a seamless horizon dome."""
 
-    def __init__(self, chunk_size: float = 5.8, radius_chunks: int = 2, theme: str = "stark_blue") -> None:
+    def __init__(self, chunk_size: float = 8.4, radius_chunks: int = 3, theme: str = "stark_blue") -> None:
         self.chunk_size = chunk_size
         self.radius_chunks = radius_chunks
         self.theme = theme if theme in COLOR_THEMES else "stark_blue"
-        self.chunks: Dict[Tuple[int, int, int], CinemaCyberspaceChunk] = {}
+        self.chunks: Dict[Tuple[int, int, int], CyberspaceSector] = {}
         self._last_center: Optional[Tuple[int, int, int]] = None
         self.atlas_tex: int = 0
+        self.skybox = HorizonBackdrop(theme=self.theme)
 
     def ensure_atlas(self) -> None:
         if not self.atlas_tex:
-            self.atlas_tex = create_cinema_cube_atlas_texture(self.theme)
+            self.atlas_tex = create_cube_atlas_texture(self.theme)
 
     def set_theme(self, theme: str) -> None:
         t = theme.strip().lower()
         if t in COLOR_THEMES and t != self.theme:
             self.release()
             self.theme = t
+            self.skybox.set_theme(t)
             self._last_center = None
             self.ensure_atlas()
 
@@ -638,12 +972,14 @@ class UnlimitedCyberspaceWorld:
             except Exception:
                 pass
             self.atlas_tex = 0
+        self.skybox.release()
 
     def reupload_all(self) -> None:
         self.atlas_tex = 0
+        self.skybox.tex_id = 0
         self.ensure_atlas()
         for ch in self.chunks.values():
-            ch.vbo_sv = ch.vbo_suv = ch.vbo_sc = ch.vbo_ev = ch.vbo_ec = ch.vbo_rv = ch.vbo_rc = None
+            ch.vbo_sv = ch.vbo_suv = ch.vbo_sc = ch.vbo_rv = ch.vbo_rc = None
             ch.upload()
 
     def update_around(self, cam_x: float, cam_y: float, cam_z: float) -> None:
@@ -657,10 +993,11 @@ class UnlimitedCyberspaceWorld:
 
         r = self.radius_chunks
         needed: Set[Tuple[int, int, int]] = set()
+        r2_limit = r * r + 3
         for dx in range(-r, r + 1):
             for dy in range(-r, r + 1):
                 for dz in range(-r, r + 1):
-                    if dx * dx + dy * dy + dz * dz <= (r * r + 2):
+                    if dx * dx + dy * dy + dz * dz <= r2_limit:
                         needed.add((cx + dx, cy + dy, cz + dz))
 
         for old_k in list(self.chunks.keys()):
@@ -670,68 +1007,1044 @@ class UnlimitedCyberspaceWorld:
 
         for k in needed:
             if k not in self.chunks:
-                ch = CinemaCyberspaceChunk(k, self.chunk_size, self.theme)
+                ch = CyberspaceSector(k, self.chunk_size, self.theme)
                 ch.upload()
                 self.chunks[k] = ch
 
-    def draw(self, glow_thick: float, dual_pass: bool) -> None:
+    def draw(self, cam_x: float = 0.0, cam_y: float = 0.0, cam_z: float = 0.0, now_t: float = 0.0) -> None:
+        self.skybox.draw(cam_x, cam_y, cam_z)
         self.ensure_atlas()
-        # 1. Depth-tested textured smoked-glass & brushed-steel cube city
+
         glEnable(GL_DEPTH_TEST)
         glDepthMask(True)
+        glEnable(GL_CULL_FACE)
+        glDisable(GL_BLEND)
         glEnable(GL_TEXTURE_2D)
         glEnableClientState(GL_TEXTURE_COORD_ARRAY)
         glBindTexture(GL_TEXTURE_2D, self.atlas_tex)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
         for ch in self.chunks.values():
-            ch.draw_textured_solids()
+            ch.draw_solids()
         glBindTexture(GL_TEXTURE_2D, 0)
         glDisableClientState(GL_TEXTURE_COORD_ARRAY)
         glDisable(GL_TEXTURE_2D)
+        glDisable(GL_CULL_FACE)
 
-        # 2. Additive specular edge bevels & fiber-optic light conduits
+        glEnable(GL_BLEND)
         glDepthMask(False)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+        glLineWidth(1.0)
         for ch in self.chunks.values():
-            ch.draw_edges_and_rails(glow_thick, dual_pass)
+            ch.draw_rails()
+        glEnable(GL_POINT_SMOOTH)
+        glPointSize(2.8)
+        for ch in self.chunks.values():
+            ch.draw_dust_and_pulses(now_t)
         glDepthMask(True)
 
 
-# ============================================================================
-# 3. ON-DEMAND HOLOGRAPHIC CUBE DISPLAY (VIDEO / IMAGE / TEXT / TELEMETRY)
-#    Hidden by default (`display_mode = "none"`) until commanded via JSON!
-# ============================================================================
-
-
-class OnDemandHoloDisplay:
-    """
-    Materializes 1 to 12 joined realistic brushed-titanium & smoked-glass cubes
-    ONLY when you request a video, image, text readout, or telemetry feed via JSON.
-    """
+class AudioTrackPlayer:
+    """Plays audio for expanded videos using ffmpeg+pygame.mixer, native Windows MediaPlayer, or ffplay."""
 
     def __init__(self) -> None:
-        self.mode: str = "none"  # "none" | "video" | "image" | "text" | "telemetry"
-        self.cube_count: int = 1  # 1, 2, 4, 6, 8, 9, or 12 joined cubes
+        self._proc: Optional[subprocess.Popen] = None
+        self._temp_wav: Optional[str] = None
+        self._using_mixer: bool = False
+        self._paused: bool = False
+
+    def play(self, media_path: str, loop: bool = True) -> None:
+        self.stop()
+        if not media_path or not os.path.isfile(media_path):
+            return
+        self._paused = False
+
+        ext = os.path.splitext(media_path)[1].lower()
+        if ext in (".wav", ".mp3", ".ogg"):
+            if self._play_via_mixer(media_path, loop):
+                return
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin and self._extract_and_play_mixer(ffmpeg_bin, media_path, loop):
+            return
+
+        if os.name == "nt" and self._play_via_win_wpf(media_path, loop):
+            return
+
+        ffplay_bin = shutil.which("ffplay")
+        if ffplay_bin:
+            try:
+                cmd = [ffplay_bin, "-nodisp", "-loglevel", "quiet"]
+                cmd.extend(["-loop", "0"] if loop else ["-autoexit"])
+                cmd.append(media_path)
+                creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=creation,
+                )
+            except Exception:
+                self._proc = None
+
+    def _play_via_mixer(self, audio_path: str, loop: bool) -> bool:
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            pygame.mixer.music.load(audio_path)
+            pygame.mixer.music.play(-1 if loop else 0)
+            self._using_mixer = True
+            return True
+        except Exception:
+            return False
+
+    def _extract_and_play_mixer(self, ffmpeg_bin: str, media_path: str, loop: bool) -> bool:
+        try:
+            fd, wav_path = tempfile.mkstemp(prefix="jarvis_audio_", suffix=".wav")
+            os.close(fd)
+            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            res = subprocess.run(
+                [
+                    ffmpeg_bin, "-y", "-i", media_path,
+                    "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
+                    wav_path,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=12,
+                creationflags=creation,
+            )
+            if res.returncode == 0 and os.path.isfile(wav_path) and os.path.getsize(wav_path) > 100:
+                self._temp_wav = wav_path
+                if self._play_via_mixer(wav_path, loop):
+                    return True
+            try:
+                os.remove(wav_path)
+            except OSError:
+                pass
+        except Exception:
+            pass
+        return False
+
+    def _play_via_win_wpf(self, media_path: str, loop: bool) -> bool:
+        try:
+            abs_p = os.path.abspath(media_path).replace("'", "''")
+            loop_flag = "$true" if loop else "$false"
+            ps_script = (
+                "Add-Type -AssemblyName PresentationCore; "
+                "$p = New-Object System.Windows.Media.MediaPlayer; "
+                f"$p.Open([Uri]::new('{abs_p}')); "
+                "$p.Volume = 0.92; "
+                "$p.Play(); "
+                f"$doLoop = {loop_flag}; "
+                "while ($true) { "
+                "  if ([Console]::In.Peek() -ne -1) { "
+                "    $cmd = [Console]::In.ReadLine(); "
+                "    if ($cmd -eq 'PAUSE') { $p.Pause() } "
+                "    elseif ($cmd -eq 'PLAY') { $p.Play() } "
+                "    elseif ($cmd -eq 'QUIT') { $p.Stop(); $p.Close(); break } "
+                "  } "
+                "  if ($doLoop -and $p.NaturalDuration.HasTimeSpan -and "
+                "      $p.Position.TotalSeconds -ge ($p.NaturalDuration.TimeSpan.TotalSeconds - 0.12)) { "
+                "    $p.Position = [TimeSpan]::Zero; $p.Play(); "
+                "  } "
+                "  Start-Sleep -Milliseconds 60; "
+                "}"
+            )
+            creation = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            self._proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-STA", "-Command", ps_script],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=creation,
+            )
+            return True
+        except Exception:
+            self._proc = None
+            return False
+
+    def set_paused(self, paused: bool) -> None:
+        if paused == self._paused:
+            return
+        self._paused = paused
+        if self._using_mixer:
+            try:
+                if paused:
+                    pygame.mixer.music.pause()
+                else:
+                    pygame.mixer.music.unpause()
+            except Exception:
+                pass
+        elif self._proc is not None and self._proc.stdin is not None:
+            try:
+                self._proc.stdin.write("PAUSE\n" if paused else "PLAY\n")
+                self._proc.stdin.flush()
+            except Exception:
+                pass
+
+    def stop(self) -> None:
+        if self._using_mixer:
+            try:
+                pygame.mixer.music.stop()
+                if hasattr(pygame.mixer.music, "unload"):
+                    pygame.mixer.music.unload()
+            except Exception:
+                pass
+            self._using_mixer = False
+
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.write("QUIT\n")
+                    self._proc.stdin.flush()
+            except Exception:
+                pass
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+
+        if self._temp_wav:
+            try:
+                if os.path.exists(self._temp_wav):
+                    os.remove(self._temp_wav)
+            except OSError:
+                pass
+            self._temp_wav = None
+        self._paused = False
+
+
+@dataclass
+class PreparedFileCubeData:
+    """Off-thread prepared payload for one file cube (zero OpenGL calls in worker threads)."""
+    generation: int
+    index: int
+    file_path: str
+    filename: str
+    ext: str
+    kind: str
+    size_str: str
+    pos: Tuple[float, float, float]
+    yaw: float
+    video_valid: bool = False
+    thumb_rgb: Optional[np.ndarray] = None
+    preview_lines: List[str] = field(default_factory=list)
+
+
+def _prepare_file_cube_worker(
+    generation: int,
+    idx: int,
+    fpath: str,
+    tex_w: int = 256,
+    tex_h: int = 256,
+) -> PreparedFileCubeData:
+    """Runs inside ThreadPoolExecutor workers (10-30 files in parallel, never touches main thread)."""
+    filename = os.path.basename(fpath)
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in VIDEO_EXTS:
+        kind = "video"
+    elif ext in IMAGE_EXTS:
+        kind = "image"
+    elif ext in AUDIO_EXTS:
+        kind = "audio"
+    elif ext in PDF_EXTS:
+        kind = "pdf"
+    elif ext in EXE_EXTS:
+        kind = "exe"
+    elif ext in OFFICE_EXTS:
+        kind = "office"
+    elif ext in ARCHIVE_EXTS:
+        kind = "archive"
+    elif ext in TEXT_EXTS:
+        kind = "text"
+    else:
+        kind = "other"
+
+    try:
+        size_str = _format_file_size(os.path.getsize(fpath))
+    except OSError:
+        size_str = ""
+
+    side = -1.0 if (idx % 2 == 0) else 1.0
+    row_i = idx // 2
+    y_off = ((row_i % 3) - 1) * 0.58 + (0.14 if side > 0 else -0.14)
+    x_off = side * 1.18
+    z_off = -2.6 - row_i * 1.65
+    yaw = 24.0 if side < 0 else -24.0
+
+    data = PreparedFileCubeData(
+        generation=generation,
+        index=idx,
+        file_path=fpath,
+        filename=filename,
+        ext=ext,
+        kind=kind,
+        size_str=size_str,
+        pos=(x_off, y_off, z_off),
+        yaw=yaw,
+    )
+
+    vh = tex_h - 42
+    if kind == "video":
+        data.video_valid = is_readable_video_file(fpath)
+        if data.video_valid and HAS_CV2 and cv2 is not None:
+            cap = None
+            try:
+                cap = cv2.VideoCapture(fpath)
+                if cap.isOpened():
+                    ok, frame = cap.read()
+                    if ok and frame is not None:
+                        resized = cv2.resize(frame, (tex_w, vh), interpolation=cv2.INTER_AREA)
+                        data.thumb_rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            except Exception:
+                pass
+            finally:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+    elif kind == "image":
+        if HAS_CV2 and cv2 is not None:
+            try:
+                img = cv2.imread(fpath, cv2.IMREAD_COLOR)
+                if img is not None:
+                    resized = cv2.resize(img, (tex_w, vh), interpolation=cv2.INTER_AREA)
+                    data.thumb_rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            except Exception:
+                pass
+    elif kind == "text":
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                for _ in range(9):
+                    ln = f.readline()
+                    if not ln:
+                        break
+                    data.preview_lines.append(ln.rstrip("\r\n")[:29])
+        except Exception:
+            data.preview_lines = ["[Click cube to view text]"]
+    elif kind == "pdf":
+        try:
+            with open(fpath, "rb") as f:
+                chunk = f.read(524288)
+            pages = len(re.findall(rb"/Type\s*/Page\b(?!s)", chunk))
+            pg_str = f"Pages: ~{pages}" if pages > 0 else "PDF Document"
+            data.preview_lines = [pg_str, f"Size: {size_str}", "", "Click cube to inspect", "PDF metadata"]
+        except Exception:
+            data.preview_lines = ["PDF Document", f"Size: {size_str}"]
+    elif kind == "exe":
+        data.preview_lines = ["EXECUTABLE FILE", f"Size: {size_str}", "", "Safe preview only", "(never auto-runs)"]
+    elif kind == "audio":
+        data.preview_lines = ["AUDIO TRACK", f"Size: {size_str}", "", "Click cube to play", "audio on screen"]
+    elif kind == "office":
+        snippet = ""
+        if ext in (".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp") and zipfile.is_zipfile(fpath):
+            try:
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    names = zf.namelist()
+                    snippet = f"Archive entries: {len(names)}"
+            except Exception:
+                snippet = "Office Document"
+        data.preview_lines = [f"{ext[1:].upper()} DOCUMENT", f"Size: {size_str}", snippet, "", "Click cube to inspect"]
+    elif kind == "archive":
+        info = "Compressed Archive"
+        if ext == ".zip" and zipfile.is_zipfile(fpath):
+            try:
+                with zipfile.ZipFile(fpath, "r") as zf:
+                    info = f"Files inside: {len(zf.namelist())}"
+            except Exception:
+                pass
+        data.preview_lines = [info, f"Size: {size_str}", "", "Click cube to inspect"]
+
+    return data
+
+
+class FolderFileCube:
+    """Single clickable 3D cube representing one file from the watched folder."""
+
+    def __init__(self, prep: PreparedFileCubeData, size: float = 0.90) -> None:
+        self.file_path = prep.file_path
+        self.filename = prep.filename
+        self.ext = prep.ext
+        self.kind = prep.kind
+        self.size_str = prep.size_str
+        self.pos = prep.pos
+        self.size = size
+        self.yaw = prep.yaw
+        self.video_valid = prep.video_valid
+        self._preview_lines = prep.preview_lines
+        self._thumb_rgb = prep.thumb_rgb
+
+        self.tex_id: Optional[int] = None
+        self.tex_w = 256
+        self.tex_h = 256
+        self._cap: Any = None
+        self._last_vid_ts: float = 0.0
+        self._preview_interval: float = 1.0 / 12.0
+        self._paused_for_expand: bool = False
+        self._static_ready: bool = False
+        self._label_strip: Optional[np.ndarray] = None
+        self._spawn_t: float = 0.0
+
+    def _build_label_strip(self, tag: str, accent_rgb: Tuple[int, int, int]) -> np.ndarray:
+        surf = pygame.Surface((self.tex_w, 42))
+        surf.fill((8, 18, 30))
+        try:
+            pygame.draw.line(surf, accent_rgb, (0, 0), (self.tex_w, 0), 2)
+            f_tag = pygame.font.SysFont("consolas", 12, bold=True)
+            f_name = pygame.font.SysFont("consolas", 13, bold=True)
+            surf.blit(f_tag.render(tag, True, accent_rgb), (8, 5))
+            short_name = self.filename if len(self.filename) <= 26 else (self.filename[:23] + "...")
+            surf.blit(f_name.render(short_name, True, (226, 246, 255)), (8, 21))
+        except Exception:
+            pass
+        raw = pygame.image.tostring(surf, "RGB", False)
+        return np.frombuffer(raw, dtype=np.uint8).reshape((42, self.tex_w, 3)).copy()
+
+    def _ensure_tex(self) -> None:
+        if self.tex_id is None:
+            self.tex_id = int(glGenTextures(1))
+            glBindTexture(GL_TEXTURE_2D, self.tex_id)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+            blank = np.full((self.tex_h, self.tex_w, 3), 18, dtype=np.uint8)
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, self.tex_w, self.tex_h, 0, GL_RGB, GL_UNSIGNED_BYTE, blank)
+            glBindTexture(GL_TEXTURE_2D, 0)
+
+    def _upload_rgb(self, rgb: np.ndarray) -> None:
+        self._ensure_tex()
+        glBindTexture(GL_TEXTURE_2D, self.tex_id)
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self.tex_w, self.tex_h, GL_RGB, GL_UNSIGNED_BYTE, np.ascontiguousarray(rgb))
+        glBindTexture(GL_TEXTURE_2D, 0)
+
+    def set_live_decoder(self, active: bool) -> None:
+        if self.kind != "video" or not self.video_valid or not HAS_CV2 or cv2 is None:
+            return
+        if active and not self._paused_for_expand:
+            if self._cap is None:
+                try:
+                    cap = cv2.VideoCapture(self.file_path)
+                    if cap.isOpened():
+                        self._cap = cap
+                    else:
+                        cap.release()
+                except Exception:
+                    self._cap = None
+        else:
+            if self._cap is not None:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+
+    def _build_initial_card(self) -> np.ndarray:
+        vh = self.tex_h - 42
+        if self.kind == "video":
+            self._label_strip = self._build_label_strip("VIDEO  [CLICK FOR SCREEN]", (72, 224, 255))
+            if self._thumb_rgb is not None:
+                canvas = np.empty((self.tex_h, self.tex_w, 3), dtype=np.uint8)
+                canvas[:vh, :, :] = self._thumb_rgb
+                canvas[vh:, :, :] = self._label_strip
+                return canvas
+
+        if self.kind == "image":
+            strip = self._build_label_strip("IMAGE  [CLICK TO EXPAND]", (110, 240, 255))
+            if self._thumb_rgb is not None:
+                canvas = np.empty((self.tex_h, self.tex_w, 3), dtype=np.uint8)
+                canvas[:vh, :, :] = self._thumb_rgb
+                canvas[vh:, :, :] = strip
+                return canvas
+            try:
+                surf = pygame.image.load(self.file_path)
+                surf = pygame.transform.smoothscale(surf, (self.tex_w, vh))
+                full = pygame.Surface((self.tex_w, self.tex_h))
+                full.fill((8, 18, 30))
+                full.blit(surf, (0, 0))
+                raw = pygame.image.tostring(full, "RGB", False)
+                arr = np.frombuffer(raw, dtype=np.uint8).reshape((self.tex_h, self.tex_w, 3)).copy()
+                arr[vh:, :, :] = strip
+                return arr
+            except Exception:
+                pass
+
+        surf = pygame.Surface((self.tex_w, self.tex_h))
+        surf.fill((10, 22, 38))
+        accent_map = {
+            "video": (72, 224, 255),
+            "image": (110, 240, 255),
+            "text": (255, 178, 64),
+            "pdf": (255, 92, 92),
+            "exe": (255, 118, 48),
+            "audio": (98, 255, 188),
+            "office": (92, 178, 255),
+            "archive": (200, 152, 255),
+            "other": (132, 206, 242),
+        }
+        accent = accent_map.get(self.kind, (140, 210, 255))
+        try:
+            pygame.draw.rect(surf, accent, (4, 4, self.tex_w - 8, self.tex_h - 8), 2)
+            f_hdr = pygame.font.SysFont("consolas", 15, bold=True)
+            f_body = pygame.font.SysFont("consolas", 12)
+            if self.kind == "other":
+                # Unknown format: clean cube showing ONLY the filename
+                name = self.filename
+                chunks = [name[i : i + 20] for i in range(0, min(len(name), 80), 20)] or ["FILE"]
+                y0 = max(36, (self.tex_h - len(chunks) * 24) // 2)
+                for ch in chunks:
+                    ts = f_hdr.render(ch, True, (226, 246, 255))
+                    tw = max(0, (self.tex_w - ts.get_width()) // 2)
+                    surf.blit(ts, (tw, y0))
+                    y0 += 24
+            else:
+                ext_label = self.ext[1:].upper() if self.ext else self.kind.upper()
+                surf.blit(f_hdr.render(f"{ext_label}  |  {self.size_str}", True, accent), (14, 14))
+                pygame.draw.line(surf, accent, (12, 36), (self.tex_w - 12, 36), 1)
+                short_name = self.filename if len(self.filename) <= 24 else (self.filename[:21] + "...")
+                surf.blit(f_hdr.render(short_name, True, (236, 248, 255)), (14, 44))
+
+                if self.kind in ("text", "pdf", "exe", "audio", "office", "archive"):
+                    lines = self._preview_lines or [f"{ext_label} FILE"]
+                elif self.kind == "video":
+                    if not self.video_valid:
+                        lines = ["VIDEO FILE", "", "Incomplete / corrupt MP4", "(missing moov atom)"]
+                    else:
+                        lines = ["VIDEO NODE", "", "Click cube to attach", "4-12 cubes & play audio"]
+                else:
+                    lines = [self.filename[:26]]
+
+                y = 74
+                for ln in lines:
+                    surf.blit(f_body.render(str(ln)[:29], True, (186, 228, 250)), (14, y))
+                    y += 17
+        except Exception:
+            pass
+        raw = pygame.image.tostring(surf, "RGB", False)
+        return np.frombuffer(raw, dtype=np.uint8).reshape((self.tex_h, self.tex_w, 3)).copy()
+
+    def upload_initial_texture(self) -> None:
+        if not self._static_ready:
+            self._upload_rgb(self._build_initial_card())
+            self._static_ready = True
+
+    def update(self, now_t: float) -> None:
+        self._spawn_t = min(1.0, self._spawn_t + 0.08)
+        if not self._static_ready:
+            self.upload_initial_texture()
+            return
+        if self.kind == "video" and self._cap is not None and not self._paused_for_expand:
+            if now_t - self._last_vid_ts >= self._preview_interval:
+                self._last_vid_ts = now_t
+                ok, frame = self._cap.read()
+                if not ok:
+                    self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok, frame = self._cap.read()
+                if ok and frame is not None:
+                    vh = self.tex_h - 42
+                    resized = cv2.resize(frame, (self.tex_w, vh), interpolation=cv2.INTER_AREA)
+                    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+                    canvas = np.empty((self.tex_h, self.tex_w, 3), dtype=np.uint8)
+                    canvas[:vh, :, :] = rgb
+                    if self._label_strip is not None:
+                        canvas[vh:, :, :] = self._label_strip
+                    self._upload_rgb(canvas)
+
+    def draw_at(
+        self,
+        px: float,
+        py: float,
+        pz: float,
+        dx: float,
+        dy: float,
+        dz: float,
+        hovered: bool = False,
+        glow_mul: float = 1.0,
+        shade: float = 1.0,
+    ) -> None:
+        if not self._static_ready or self.tex_id is None:
+            return
+        ease = 1.0 - (1.0 - self._spawn_t) ** 3
+        hx = dx * 0.5 * max(0.08, ease)
+        hy = dy * 0.5 * max(0.08, ease)
+        hz = dz * 0.5 * max(0.08, ease)
+
+        glPushMatrix()
+        glTranslatef(px, py, pz)
+        glScalef(hx * 2.0, hy * 2.0, hz * 2.0)
+        h = 0.5
+
+        glEnable(GL_DEPTH_TEST)
+        glDepthMask(True)
+        glDisable(GL_BLEND)
+        glDisable(GL_CULL_FACE)
+        glDisableClientState(GL_COLOR_ARRAY)
+        glEnable(GL_TEXTURE_2D)
+        glBindTexture(GL_TEXTURE_2D, self.tex_id)
+
+        tint = (1.18 if hovered else 0.96) * shade
+        glColor4f(tint, tint, tint, 1.0)
+
+        glBegin(GL_QUADS)
+        glTexCoord2f(0.0, 1.0); glVertex3f(-h, -h, +h)
+        glTexCoord2f(1.0, 1.0); glVertex3f(+h, -h, +h)
+        glTexCoord2f(1.0, 0.0); glVertex3f(+h, +h, +h)
+        glTexCoord2f(0.0, 0.0); glVertex3f(-h, +h, +h)
+
+        glTexCoord2f(0.0, 1.0); glVertex3f(+h, -h, -h)
+        glTexCoord2f(1.0, 1.0); glVertex3f(-h, -h, -h)
+        glTexCoord2f(1.0, 0.0); glVertex3f(-h, +h, -h)
+        glTexCoord2f(0.0, 0.0); glVertex3f(+h, +h, -h)
+
+        glTexCoord2f(0.0, 1.0); glVertex3f(+h, -h, +h)
+        glTexCoord2f(1.0, 1.0); glVertex3f(+h, -h, -h)
+        glTexCoord2f(1.0, 0.0); glVertex3f(+h, +h, -h)
+        glTexCoord2f(0.0, 0.0); glVertex3f(+h, +h, +h)
+
+        glTexCoord2f(0.0, 1.0); glVertex3f(-h, -h, -h)
+        glTexCoord2f(1.0, 1.0); glVertex3f(-h, -h, +h)
+        glTexCoord2f(1.0, 0.0); glVertex3f(-h, +h, +h)
+        glTexCoord2f(0.0, 0.0); glVertex3f(-h, +h, -h)
+
+        glColor4f(0.85 * tint, 0.92 * tint, 1.0 * tint, 1.0)
+        glTexCoord2f(0.0, 1.0); glVertex3f(-h, +h, +h)
+        glTexCoord2f(1.0, 1.0); glVertex3f(+h, +h, +h)
+        glTexCoord2f(1.0, 0.0); glVertex3f(+h, +h, -h)
+        glTexCoord2f(0.0, 0.0); glVertex3f(-h, +h, -h)
+
+        glColor4f(0.55 * tint, 0.65 * tint, 0.78 * tint, 1.0)
+        glTexCoord2f(0.0, 1.0); glVertex3f(-h, -h, -h)
+        glTexCoord2f(1.0, 1.0); glVertex3f(+h, -h, -h)
+        glTexCoord2f(1.0, 0.0); glVertex3f(+h, -h, +h)
+        glTexCoord2f(0.0, 0.0); glVertex3f(-h, -h, +h)
+        glEnd()
+
+        glBindTexture(GL_TEXTURE_2D, 0)
+        glDisable(GL_TEXTURE_2D)
+
+        glEnable(GL_BLEND)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+        glLineWidth(2.2 if hovered else 1.2)
+        if self.kind == "video":
+            r, g, b = (0.30, 0.92, 1.00)
+        elif self.kind == "image":
+            r, g, b = (0.60, 0.96, 1.00)
+        else:
+            r, g, b = (1.00, 0.68, 0.22)
+        alpha = clamp((0.88 if hovered else 0.24) * glow_mul * shade, 0.08, 0.95)
+        glColor4f(r, g, b, alpha)
+        eh = h * 1.015
+        glBegin(GL_LINES)
+        for a, b_i in (
+            (0, 1), (1, 2), (2, 3), (3, 0),
+            (4, 5), (5, 6), (6, 7), (7, 4),
+            (0, 4), (1, 5), (2, 6), (3, 7),
+        ):
+            ca = _UNIT_CUBE_CORNERS[a] * (eh * 2.0)
+            cb = _UNIT_CUBE_CORNERS[b_i] * (eh * 2.0)
+            glVertex3f(float(ca[0]), float(ca[1]), float(ca[2]))
+            glVertex3f(float(cb[0]), float(cb[1]), float(cb[2]))
+        glEnd()
+        glEnableClientState(GL_COLOR_ARRAY)
+        glPopMatrix()
+
+    def draw(self, hovered: bool = False, glow_mul: float = 1.0) -> None:
+        px, py, pz = self.pos
+        self.draw_at(px, py, pz, self.size, self.size, self.size, hovered=hovered, glow_mul=glow_mul, shade=1.0)
+
+    @staticmethod
+    def ray_intersect_box(
+        ray_o: np.ndarray,
+        ray_d: np.ndarray,
+        center: Tuple[float, float, float],
+        dims: Tuple[float, float, float],
+    ) -> Optional[float]:
+        c = np.array(center, dtype=np.float64)
+        h = np.array(dims, dtype=np.float64) * 0.54
+        bmin = c - h
+        bmax = c + h
+        tmin = -1e9
+        tmax = 1e9
+        for axis in range(3):
+            if abs(ray_d[axis]) < 1e-8:
+                if ray_o[axis] < bmin[axis] or ray_o[axis] > bmax[axis]:
+                    return None
+            else:
+                inv = 1.0 / ray_d[axis]
+                t1 = (bmin[axis] - ray_o[axis]) * inv
+                t2 = (bmax[axis] - ray_o[axis]) * inv
+                if t1 > t2:
+                    t1, t2 = t2, t1
+                tmin = max(tmin, t1)
+                tmax = min(tmax, t2)
+                if tmin > tmax:
+                    return None
+        return tmin if tmin > 0.1 else (tmax if tmax > 0.1 else None)
+
+    def ray_intersect(self, ray_o: np.ndarray, ray_d: np.ndarray) -> Optional[float]:
+        center = np.array(self.pos, dtype=np.float64)
+        half = self.size * 0.56
+        bmin = center - half
+        bmax = center + half
+        tmin = -1e9
+        tmax = 1e9
+        for axis in range(3):
+            if abs(ray_d[axis]) < 1e-8:
+                if ray_o[axis] < bmin[axis] or ray_o[axis] > bmax[axis]:
+                    return None
+            else:
+                inv = 1.0 / ray_d[axis]
+                t1 = (bmin[axis] - ray_o[axis]) * inv
+                t2 = (bmax[axis] - ray_o[axis]) * inv
+                if t1 > t2:
+                    t1, t2 = t2, t1
+                tmin = max(tmin, t1)
+                tmax = min(tmax, t2)
+                if tmin > tmax:
+                    return None
+        return tmin if tmin > 0.1 else (tmax if tmax > 0.1 else None)
+
+    def release(self) -> None:
+        self.set_live_decoder(False)
+        if self.tex_id is not None:
+            try:
+                glDeleteTextures([self.tex_id])
+            except Exception:
+                pass
+            self.tex_id = None
+
+
+class FolderCubeGallery:
+    """
+    Non-blocking asynchronous folder loader:
+      - Window starts immediately (0 ms main-thread block even with 500+ files).
+      - Background scanner discovers files and dispatches parallel batches of
+        10-30 files into a ThreadPoolExecutor.
+      - Main thread uploads up to MAX_GPU_UPLOADS_PER_FRAME cubes per frame
+        and keeps live video decoding active on the nearest video cubes.
+    """
+
+    def __init__(self, folder_path: str = SCRIPT_DIR, batch_size: int = PARALLEL_BATCH_SIZE) -> None:
+        self.folder_path = folder_path
+        self.batch_size = int(clamp(batch_size, 1, 30))
+        self.cubes: List[FolderFileCube] = []
+        self._cubes_by_path: Dict[str, FolderFileCube] = {}
+        self._ready_queue: "queue.Queue[PreparedFileCubeData]" = queue.Queue()
+        self._executor = ThreadPoolExecutor(max_workers=LOADER_WORKERS, thread_name_prefix="jarvis_loader")
+        self._stop = threading.Event()
+        self._gen_lock = threading.Lock()
+        self._generation: int = 0
+        self._known_paths: Set[str] = set()
+        self._next_slot_idx: int = 0
+        self._last_proximity_ts: float = 0.0
+        self.hovered_index: int = -1
+        self.expanded_file: str = ""
+        self._scanner_thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if self._scanner_thread is None:
+            self._scanner_thread = threading.Thread(target=self._background_watch_loop, daemon=True)
+            self._scanner_thread.start()
+
+    def set_folder(self, folder_path: str) -> None:
+        p = folder_path.strip() if folder_path else SCRIPT_DIR
+        if not os.path.isdir(p):
+            p = SCRIPT_DIR
+        if p != self.folder_path:
+            with self._gen_lock:
+                self._generation += 1
+                self.folder_path = p
+                self._known_paths.clear()
+                self._next_slot_idx = 0
+            self._drain_queue()
+            self.release_cubes()
+
+    def _drain_queue(self) -> None:
+        while True:
+            try:
+                self._ready_queue.get_nowait()
+            except queue.Empty:
+                break
+
+    def _background_watch_loop(self) -> None:
+        while not self._stop.is_set():
+            with self._gen_lock:
+                gen = self._generation
+                folder = self.folder_path
+            if os.path.isdir(folder):
+                try:
+                    entries: List[str] = []
+                    with os.scandir(folder) as it:
+                        for entry in it:
+                            name = entry.name
+                            if name.lower() in SKIP_FILENAMES or name.startswith("."):
+                                continue
+                            if entry.is_file():
+                                entries.append(entry.path)
+                    entries.sort(key=lambda s: os.path.basename(s).lower())
+
+                    new_files: List[Tuple[int, str]] = []
+                    with self._gen_lock:
+                        if gen != self._generation:
+                            continue
+                        for fpath in entries:
+                            if fpath not in self._known_paths:
+                                self._known_paths.add(fpath)
+                                new_files.append((self._next_slot_idx, fpath))
+                                self._next_slot_idx += 1
+
+                    # Prepare newly discovered files in parallel batches of 10-30
+                    for i in range(0, len(new_files), self.batch_size):
+                        if self._stop.is_set():
+                            break
+                        with self._gen_lock:
+                            if gen != self._generation:
+                                break
+                        batch = new_files[i : i + self.batch_size]
+                        futures = [
+                            self._executor.submit(_prepare_file_cube_worker, gen, idx, fp)
+                            for idx, fp in batch
+                        ]
+                        for fut in futures:
+                            if self._stop.is_set():
+                                break
+                            try:
+                                prep = fut.result(timeout=15.0)
+                                with self._gen_lock:
+                                    if prep.generation == self._generation:
+                                        self._ready_queue.put(prep)
+                            except Exception:
+                                pass
+                except OSError:
+                    pass
+            self._stop.wait(2.5)
+
+    def set_expanded_file(self, path: str) -> None:
+        self.expanded_file = path
+        for c in self.cubes:
+            is_exp = bool(path and os.path.abspath(c.file_path) == os.path.abspath(path))
+            c._paused_for_expand = is_exp
+            if is_exp:
+                c.set_live_decoder(False)
+
+    def reupload_all(self) -> None:
+        for c in self.cubes:
+            c.tex_id = None
+            c._static_ready = False
+
+    def _update_video_decoder_proximity(self, cam_x: float, cam_y: float, cam_z: float, world: Optional[CyberspaceWorld] = None) -> None:
+        vids = [c for c in self.cubes if c.kind == "video" and c.video_valid and not c._paused_for_expand]
+        if not vids:
+            return
+        n_files = len(self.cubes)
+        if world is not None and world.chunks and n_files > 0:
+            # Score each video file by the nearest world media_slot mapped to it
+            best_d2: Dict[int, float] = {}
+            for ch in world.chunks.values():
+                for sx, sy, sz, _, _, _, sh in ch.media_slots:
+                    fi = sh % n_files
+                    d2 = (sx - cam_x) ** 2 + (sy - cam_y) ** 2 + (sz - cam_z) ** 2
+                    if fi not in best_d2 or d2 < best_d2[fi]:
+                        best_d2[fi] = d2
+            vids.sort(key=lambda c: best_d2.get(self.cubes.index(c), 1e9))
+        else:
+            vids.sort(key=lambda c: (c.pos[0] - cam_x) ** 2 + (c.pos[1] - cam_y) ** 2 + (c.pos[2] - cam_z) ** 2)
+        active_set = set(id(c) for c in vids[:MAX_ACTIVE_VIDEO_DECODERS])
+        for c in vids:
+            c.set_live_decoder(id(c) in active_set)
+
+    def update(self, now_t: float, cam_x: float = 0.0, cam_y: float = 0.0, cam_z: float = 0.0, world: Optional[CyberspaceWorld] = None) -> None:
+        # Consume at most MAX_GPU_UPLOADS_PER_FRAME prepared cubes per frame (non-blocking)
+        with self._gen_lock:
+            cur_gen = self._generation
+        uploaded = 0
+        while uploaded < MAX_GPU_UPLOADS_PER_FRAME:
+            try:
+                prep = self._ready_queue.get_nowait()
+            except queue.Empty:
+                break
+            if prep.generation != cur_gen:
+                continue
+            if prep.file_path in self._cubes_by_path:
+                continue
+            cube = FolderFileCube(prep, size=0.90)
+            cube.upload_initial_texture()
+            self.cubes.append(cube)
+            self._cubes_by_path[prep.file_path] = cube
+            uploaded += 1
+
+        if uploaded > 0 or (now_t - self._last_proximity_ts >= 0.75):
+            self._last_proximity_ts = now_t
+            self._update_video_decoder_proximity(cam_x, cam_y, cam_z, world=world)
+
+        vid_updates = 0
+        for c in self.cubes:
+            if c.kind == "video" and c._cap is not None and not c._paused_for_expand:
+                if vid_updates >= MAX_VIDEO_UPDATES_PER_TICK:
+                    c._spawn_t = min(1.0, c._spawn_t + 0.08)
+                    continue
+                prev_ts = c._last_vid_ts
+                c.update(now_t)
+                if c._last_vid_ts != prev_ts:
+                    vid_updates += 1
+            else:
+                c.update(now_t)
+
+    def pick(self, ray_o: np.ndarray, ray_d: np.ndarray, world: Optional[CyberspaceWorld] = None) -> Optional[FolderFileCube]:
+        if not self.cubes:
+            return None
+        n_files = len(self.cubes)
+        if world is not None and world.chunks:
+            best_t = 1e9
+            best_cube: Optional[FolderFileCube] = None
+            cached_slots = getattr(self, "_visible_slots", None)
+            slot_iter = (
+                [(s[1], s[2], s[3], s[4], s[5], s[6], s[7]) for s in cached_slots]
+                if cached_slots is not None
+                else [slot for ch in world.chunks.values() for slot in ch.media_slots]
+            )
+            for sx, sy, sz, dx, dy, dz, sh in slot_iter:
+                    t = FolderFileCube.ray_intersect_box(ray_o, ray_d, (sx, sy, sz), (dx, dy, dz))
+                    if t is not None and t < best_t:
+                        best_t = t
+                        best_cube = self.cubes[sh % n_files]
+            return best_cube
+        best_t = 1e9
+        best_cube = None
+        for c in self.cubes:
+            t = c.ray_intersect(ray_o, ray_d)
+            if t is not None and t < best_t:
+                best_t = t
+                best_cube = c
+        return best_cube
+
+    def update_hover(self, ray_o: np.ndarray, ray_d: np.ndarray, world: Optional[CyberspaceWorld] = None) -> None:
+        if not self.cubes:
+            self.hovered_index = -1
+            self.hovered_slot_key = -1
+            return
+        n_files = len(self.cubes)
+        if world is not None and world.chunks:
+            best_t = 1e9
+            best_idx = -1
+            best_sh = -1
+            cached_slots = getattr(self, "_visible_slots", None)
+            slot_iter = (
+                [(s[1], s[2], s[3], s[4], s[5], s[6], s[7]) for s in cached_slots]
+                if cached_slots is not None
+                else [slot for ch in world.chunks.values() for slot in ch.media_slots]
+            )
+            for sx, sy, sz, dx, dy, dz, sh in slot_iter:
+                    t = FolderFileCube.ray_intersect_box(ray_o, ray_d, (sx, sy, sz), (dx, dy, dz))
+                    if t is not None and t < best_t:
+                        best_t = t
+                        best_idx = sh % n_files
+                        best_sh = sh
+            self.hovered_index = best_idx
+            self.hovered_slot_key = best_sh
+            return
+        best_t = 1e9
+        best_idx = -1
+        for i, c in enumerate(self.cubes):
+            t = c.ray_intersect(ray_o, ray_d)
+            if t is not None and t < best_t:
+                best_t = t
+                best_idx = i
+        self.hovered_index = best_idx
+        self.hovered_slot_key = -1
+
+    def draw(
+        self,
+        glow_mul: float = 1.0,
+        world: Optional[CyberspaceWorld] = None,
+        cam_x: float = 0.0,
+        cam_y: float = 0.0,
+        cam_z: float = 0.0,
+    ) -> None:
+        if not self.cubes:
+            return
+        n_files = len(self.cubes)
+        if world is not None and world.chunks:
+            now_t = time.monotonic()
+            cached = getattr(self, "_visible_slots", None)
+            last_ts = getattr(self, "_visible_slots_ts", 0.0)
+            last_cam = getattr(self, "_visible_slots_cam", (9999.0, 9999.0, 9999.0))
+            moved2 = (cam_x - last_cam[0]) ** 2 + (cam_y - last_cam[1]) ** 2 + (cam_z - last_cam[2]) ** 2
+            if cached is None or (now_t - last_ts) >= 0.25 or moved2 >= 2.25:
+                max_d2 = MAX_MEDIA_DRAW_DIST * MAX_MEDIA_DRAW_DIST
+                near: List[Tuple[float, float, float, float, float, float, float, int]] = []
+                for ch in world.chunks.values():
+                    for sx, sy, sz, dx, dy, dz, sh in ch.media_slots:
+                        d2 = (sx - cam_x) ** 2 + (sy - cam_y) ** 2 + (sz - cam_z) ** 2
+                        if d2 <= max_d2:
+                            near.append((d2, sx, sy, sz, dx, dy, dz, sh))
+                near.sort(key=lambda item: item[0])
+                cached = near[:MAX_MEDIA_DRAW_CUBES]
+                self._visible_slots = cached
+                self._visible_slots_ts = now_t
+                self._visible_slots_cam = (cam_x, cam_y, cam_z)
+
+            hov_sh = getattr(self, "hovered_slot_key", -1)
+            for d2, sx, sy, sz, dx, dy, dz, sh in cached:
+                cube = self.cubes[sh % n_files]
+                shade = clamp(1.06 - (math.sqrt(d2) / MAX_MEDIA_DRAW_DIST) * 0.42, 0.56, 1.08)
+                cube.draw_at(sx, sy, sz, dx, dy, dz, hovered=(sh == hov_sh), glow_mul=glow_mul, shade=shade)
+            return
+        for i, c in enumerate(self.cubes):
+            c.draw(hovered=(i == self.hovered_index), glow_mul=glow_mul)
+
+    def release_cubes(self) -> None:
+        for c in self.cubes:
+            c.release()
+        self.cubes.clear()
+        self._cubes_by_path.clear()
+        self.hovered_index = -1
+
+    def release(self) -> None:
+        self._stop.set()
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        self._drain_queue()
+        self.release_cubes()
+
+
+class HoloCubeDisplay:
+    """Assembles 1 to 12 joined metallic cubes on demand for video (with audio), image, text, or telemetry."""
+
+    def __init__(self) -> None:
+        self.mode: str = "none"
+        self.cube_count: int = 8
         self.media_path: str = ""
         self.display_title: str = "STARK DATA ARCHIVE"
         self.display_text: str = ""
         self.loop: bool = True
         self.paused: bool = False
         self.scale: float = 1.0
-        self.pos: Tuple[float, float, float] = (0.0, 0.0, 0.0)
+        self.anchor_pos: Tuple[float, float, float] = (0.0, 0.0, -3.1)
+        self.anchor_yaw: float = 0.0
         self.theme: str = "stark_blue"
 
-        self._materialize: float = 0.0  # smooth 0 -> 1 materialize transition
+        self._materialize: float = 0.0
         self._tex_id: Optional[int] = None
-        self._tex_w: int = 512
-        self._tex_h: int = 320
+        self._tex_w: int = 640
+        self._tex_h: int = 360
         self._cap: Any = None
+        self._audio = AudioTrackPlayer()
         self._static_frame: Optional[np.ndarray] = None
         self._dirty_static: bool = False
         self._last_frame_ts: float = 0.0
         self._frame_interval: float = 1.0 / 24.0
-        self._buf = np.zeros((320, 512, 3), dtype=np.uint8)
-        self._yy, self._xx = np.mgrid[0:320, 0:512].astype(np.float32)
+        self._buf = np.zeros((360, 640, 3), dtype=np.uint8)
+        self._yy, self._xx = np.mgrid[0:360, 0:640].astype(np.float32)
 
     def release(self) -> None:
         self._close_video()
@@ -743,6 +2056,7 @@ class OnDemandHoloDisplay:
             self._tex_id = None
 
     def _close_video(self) -> None:
+        self._audio.stop()
         if self._cap is not None:
             try:
                 self._cap.release()
@@ -754,129 +2068,142 @@ class OnDemandHoloDisplay:
         ni = int(clamp(n, 1, 12))
         self.cube_count = min(DISPLAY_CUBE_GRIDS.keys(), key=lambda k: abs(k - ni))
 
+    def place_in_front_of(self, cam_x: float, cam_y: float, cam_z: float, rot_x: float, rot_y: float, dist: float = 3.0) -> None:
+        rx = math.radians(rot_x)
+        ry = math.radians(rot_y)
+        fx = math.sin(ry) * math.cos(rx)
+        fy = -math.sin(rx)
+        fz = -math.cos(ry) * math.cos(rx)
+        self.anchor_pos = (cam_x + fx * dist, cam_y + fy * dist, cam_z + fz * dist)
+        self.anchor_yaw = -rot_y
+
     def clear(self) -> None:
+        self._close_video()
         self.mode = "none"
         self.media_path = ""
-        self._close_video()
         self._static_frame = None
+        self._materialize = 0.0
 
-    def show_video(self, path: str, cubes: Optional[int] = None) -> None:
-        p = path.strip()
+    def show_video(self, path: str, cubes: Optional[int] = None, with_audio: bool = True) -> None:
+        self._close_video()
         self.mode = "video"
-        self.set_cube_count(cubes if cubes is not None else max(4, self.cube_count))
-        if p == self.media_path and self._cap is not None:
-            return
-        self.media_path = p
-        self._static_frame = None
-        self._close_video()
-        if p and os.path.exists(p):
+        self.media_path = path.strip()
+        target_c = int(clamp(cubes if cubes is not None else 8, 4, 12))
+        self.set_cube_count(target_c)
+        self._materialize = 0.0
+        if HAS_CV2 and cv2 is not None and is_readable_video_file(self.media_path):
             try:
-                import cv2  # type: ignore
-
-                cap = cv2.VideoCapture(p)
-                if cap is not None and cap.isOpened():
+                cap = cv2.VideoCapture(self.media_path)
+                if cap.isOpened():
+                    self._cap = cap
                     fps = float(cap.get(cv2.CAP_PROP_FPS) or 24.0)
                     self._frame_interval = 1.0 / clamp(fps, 10.0, 60.0)
-                    self._cap = cap
+                    if with_audio:
+                        self._audio.play(self.media_path, loop=self.loop)
+                else:
+                    cap.release()
             except Exception:
                 self._cap = None
+        if self._cap is None and self.media_path:
+            self._static_frame = self._render_text_surface(
+                "VIDEO UNREADABLE",
+                f"{os.path.basename(self.media_path)}\n\nFile is incomplete or missing moov atom.",
+            )
+            self._dirty_static = True
 
     def show_image(self, path: str, cubes: Optional[int] = None) -> None:
-        p = path.strip()
-        self.mode = "image"
-        if cubes is not None:
-            self.set_cube_count(cubes)
         self._close_video()
-        self.media_path = p
+        self.mode = "image"
+        self.media_path = path.strip()
+        self.set_cube_count(cubes if cubes is not None else 4)
+        self._materialize = 0.0
         self._static_frame = None
-        if p and os.path.exists(p):
+        if self.media_path and os.path.isfile(self.media_path):
             try:
-                surf = pygame.image.load(p)
+                surf = pygame.image.load(self.media_path)
                 surf = pygame.transform.smoothscale(surf, (self._tex_w, self._tex_h))
-                raw = pygame.image.tostring(surf, "RGB", True)
+                raw = pygame.image.tostring(surf, "RGB", False)
                 self._static_frame = np.frombuffer(raw, dtype=np.uint8).reshape((self._tex_h, self._tex_w, 3)).copy()
-                self._dirty_static = True
-                return
             except Exception:
-                pass
-        # Clean placeholder graphic if image path is missing
-        self._static_frame = self._render_text_surface("IMAGE NOT FOUND", p or "Specify a valid image_path in JSON")
+                self._static_frame = None
+        if self._static_frame is None:
+            self._static_frame = self._render_text_surface("IMAGE NOT FOUND", self.media_path or "No image_path set")
         self._dirty_static = True
 
     def show_text(self, text: str, title: Optional[str] = None, cubes: Optional[int] = None) -> None:
+        self._close_video()
         self.mode = "text"
-        if cubes is not None:
-            self.set_cube_count(cubes)
         if title is not None:
             self.display_title = title
         self.display_text = text
-        self._close_video()
+        self.set_cube_count(cubes if cubes is not None else (6 if len(text) > 120 else 4))
+        self._materialize = 0.0
         self._static_frame = self._render_text_surface(self.display_title, self.display_text)
         self._dirty_static = True
 
-    def show_telemetry(self, cubes: Optional[int] = None) -> None:
-        self.mode = "telemetry"
-        if cubes is not None:
-            self.set_cube_count(cubes)
-        self._close_video()
-        self._static_frame = None
-
-    def _render_text_surface(self, title: str, body: str) -> np.ndarray:
-        """Renders razor-sharp cinema Stark holographic typography onto a smoked-glass surface."""
-        w, h = self._tex_w, self._tex_h
-        _, edge_rgb, hot_rgb, _, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
-        ec = (int(edge_rgb[0] * 255), int(edge_rgb[1] * 255), int(edge_rgb[2] * 255))
-        hc = (int(hot_rgb[0] * 255), int(hot_rgb[1] * 255), int(hot_rgb[2] * 255))
-
+    def show_file_text(self, file_path: str, cubes: int = 6) -> None:
+        title = os.path.basename(file_path)
+        lines: List[str] = []
         try:
-            if not pygame.font.get_init():
-                pygame.font.init()
-            surf = pygame.Surface((w, h))
-            surf.fill((8, 18, 28))
-            # Subtle horizontal scanlines + Stark border brackets
-            for y in range(0, h, 4):
-                pygame.draw.line(surf, (12, 26, 40), (0, y), (w, y), 1)
-            pygame.draw.rect(surf, ec, (10, 10, w - 20, h - 20), 2)
-            pygame.draw.line(surf, ec, (22, 54), (w - 22, 54), 2)
+            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+                for _ in range(28):
+                    ln = f.readline()
+                    if not ln:
+                        break
+                    lines.append(ln.rstrip("\r\n"))
+            body = "\n".join(lines) if lines else "[Empty file]"
+        except Exception as exc:
+            body = f"File: {file_path}\n({exc})"
+        self.show_text(body, title=title, cubes=cubes)
 
-            f_title = pygame.font.SysFont("consolas,dejavusansmono,monospace", 24, bold=True)
-            f_body = pygame.font.SysFont("consolas,dejavusansmono,monospace", 20)
-            surf.blit(f_title.render(str(title)[:34].upper(), True, hc), (24, 20))
+    def show_telemetry(self, cubes: Optional[int] = None) -> None:
+        self._close_video()
+        self.mode = "telemetry"
+        self.set_cube_count(cubes if cubes is not None else 6)
+        self._materialize = 0.0
 
-            # Word-wrap body cleanly across lines
-            words = str(body).replace("\r", "").split(" ")
+    def set_paused(self, paused: bool) -> None:
+        self.paused = paused
+        self._audio.set_paused(paused)
+
+    def _render_text_surface(self, title: str, text: str) -> np.ndarray:
+        surf = pygame.Surface((self._tex_w, self._tex_h))
+        surf.fill((8, 18, 32))
+        try:
+            _, teal, ice, _, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
+            t_col = (int(teal[0] * 255), int(teal[1] * 255), int(teal[2] * 255))
+            i_col = (int(ice[0] * 255), int(ice[1] * 255), int(ice[2] * 255))
+            pygame.draw.rect(surf, t_col, (6, 6, self._tex_w - 12, self._tex_h - 12), 2)
+            font_t = pygame.font.SysFont("consolas", 22, bold=True)
+            font_b = pygame.font.SysFont("consolas", 15)
+            surf.blit(font_t.render(str(title)[:48], True, i_col), (22, 18))
+            pygame.draw.line(surf, t_col, (20, 48), (self._tex_w - 20, 48), 2)
+
             lines: List[str] = []
-            cur = ""
-            for wd in words:
-                for sub_i, part in enumerate(wd.split("\n")):
-                    if sub_i > 0:
-                        lines.append(cur)
-                        cur = part
-                    else:
-                        cand = f"{cur} {part}".strip()
-                        if len(cand) > 36 and cur:
+            for para in str(text).replace("\r\n", "\n").split("\n"):
+                words = para.split(" ") if para else [""]
+                cur = ""
+                for w in words:
+                    cand = (cur + " " + w).strip() if cur else w
+                    if len(cand) > 64:
+                        if cur:
                             lines.append(cur)
-                            cur = part
-                        else:
-                            cur = cand
-            if cur:
+                        cur = w[:64]
+                    else:
+                        cur = cand
                 lines.append(cur)
 
-            y_pos = 72
-            for ln in lines[:9]:
-                surf.blit(f_body.render(ln, True, hc), (24, y_pos))
-                y_pos += 26
-
-            raw = pygame.image.tostring(surf, "RGB", True)
-            return np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 3)).copy()
+            y = 62
+            for ln in lines[:13]:
+                surf.blit(font_b.render(ln, True, (226, 246, 255)), (22, y))
+                y += 21
         except Exception:
-            # Headless fallback when pygame.font is mocked
-            return self._render_live_stark_feed(0.0, 25.0)
+            pass
+        raw = pygame.image.tostring(surf, "RGB", False)
+        return np.frombuffer(raw, dtype=np.uint8).reshape((self._tex_h, self._tex_w, 3)).copy()
 
-    def _ensure_texture(self) -> bool:
-        if self._tex_id is not None:
-            return True
-        try:
+    def _ensure_texture(self) -> None:
+        if self._tex_id is None:
             self._tex_id = int(glGenTextures(1))
             glBindTexture(GL_TEXTURE_2D, self._tex_id)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
@@ -885,289 +2212,246 @@ class OnDemandHoloDisplay:
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, self._tex_w, self._tex_h, 0, GL_RGB, GL_UNSIGNED_BYTE, self._buf)
             glBindTexture(GL_TEXTURE_2D, 0)
-            return True
-        except Exception:
-            self._tex_id = None
-            return False
 
-    def _render_live_stark_feed(self, t: float, cpu_load: float) -> np.ndarray:
-        h, w = self._tex_h, self._tex_w
-        xx, yy = self._xx, self._yy
-        nx = (xx - w * 0.5) / (w * 0.5)
-        ny = (yy - h * 0.5) / (h * 0.5)
-        rr = np.sqrt(nx * nx + ny * ny)
-        ang = np.arctan2(ny, nx)
+    def _render_live_telemetry(self, now_t: float, cpu_pct: float) -> np.ndarray:
+        _, teal, ice, amber, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
+        u = self._xx / float(self._tex_w)
+        v = self._yy / float(self._tex_h)
+        cx, cy = u - 0.5, v - 0.5
+        r = np.sqrt(cx * cx + cy * cy)
+        a = np.arctan2(cy, cx)
 
-        scan = 0.84 + 0.16 * np.sin(yy * 1.4 + t * 5.0)
-        rings = np.exp(-np.abs(np.sin(rr * 12.0 - t * 2.0)) * 11.0) * 0.62
-        sweep = np.exp(-np.abs(((ang - t * 1.35 + math.pi) % (2.0 * math.pi)) - math.pi) * 6.5) * 0.55
-        amp = 0.24 + 0.22 * clamp(cpu_load / 100.0, 0.0, 1.0)
-        wave1 = np.exp(-np.abs(ny - amp * np.sin(nx * 7.2 + t * 4.0) * np.cos(nx * 2.3 - t * 1.3)) * 22.0) * 0.95
-        grid = ((np.sin(xx * 0.24) > 0.965) | (np.sin(yy * 0.24) > 0.965)).astype(np.float32) * 0.20
+        ring1 = np.exp(-((r - 0.30) ** 2) / 0.00055)
+        ring2 = np.exp(-((r - (0.16 + 0.02 * math.sin(now_t * 2.2))) ** 2) / 0.0004)
+        sweep = np.exp(-(((a - now_t * 1.45 + math.pi) % (2.0 * math.pi) - math.pi) ** 2) / 0.09) * (r < 0.33)
+        wave = np.exp(-((v - (0.76 + 0.045 * np.sin(u * 20.0 + now_t * 4.0) * (0.4 + cpu_pct / 100.0))) ** 2) / 0.0004)
 
-        lum = np.clip((0.12 + rings + sweep + wave1 + grid) * scan, 0.0, 1.0)
-        _, edge_rgb, hot_rgb, _, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
+        img = np.zeros((self._tex_h, self._tex_w, 3), dtype=np.float32)
+        img[:, :, 0] = 0.03 + 0.42 * teal[0] * (ring1 + 0.55 * sweep) + 0.72 * ice[0] * (ring2 + wave) + 0.25 * amber[0] * wave
+        img[:, :, 1] = 0.07 + 0.42 * teal[1] * (ring1 + 0.55 * sweep) + 0.72 * ice[1] * (ring2 + wave) + 0.25 * amber[1] * wave
+        img[:, :, 2] = 0.14 + 0.42 * teal[2] * (ring1 + 0.55 * sweep) + 0.72 * ice[2] * (ring2 + wave) + 0.25 * amber[2] * wave
+        return (np.clip(img, 0.0, 1.0) * 255.0).astype(np.uint8)
 
-        buf = self._buf
-        buf[:, :, 0] = np.clip((edge_rgb[0] * lum + hot_rgb[0] * wave1 * 0.65) * 255.0, 0, 255).astype(np.uint8)
-        buf[:, :, 1] = np.clip((edge_rgb[1] * lum + hot_rgb[1] * wave1 * 0.65) * 255.0, 0, 255).astype(np.uint8)
-        buf[:, :, 2] = np.clip((edge_rgb[2] * lum + hot_rgb[2] * wave1 * 0.65) * 255.0, 0, 255).astype(np.uint8)
-        return buf
+    def _update_texture(self, now_t: float, cpu_pct: float) -> None:
+        self._ensure_texture()
+        frame_rgb: Optional[np.ndarray] = None
 
-    def _update_texture(self, t: float, cpu_load: float) -> None:
-        if not self._ensure_texture() or self._tex_id is None:
-            return
-        if self.mode in ("image", "text"):
-            if self._dirty_static and self._static_frame is not None:
-                glBindTexture(GL_TEXTURE_2D, self._tex_id)
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self._tex_w, self._tex_h, GL_RGB, GL_UNSIGNED_BYTE, self._static_frame)
-                glBindTexture(GL_TEXTURE_2D, 0)
+        if self.mode == "video":
+            if self._cap is not None and not self.paused:
+                if now_t - self._last_frame_ts >= self._frame_interval:
+                    self._last_frame_ts = now_t
+                    ok, frame = self._cap.read()
+                    if not ok and self.loop:
+                        self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                        ok, frame = self._cap.read()
+                    if ok and frame is not None:
+                        resized = cv2.resize(frame, (self._tex_w, self._tex_h), interpolation=cv2.INTER_LINEAR)
+                        frame_rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+            elif self._dirty_static and self._static_frame is not None:
+                frame_rgb = self._static_frame
                 self._dirty_static = False
+        elif self.mode in ("image", "text"):
+            if self._dirty_static and self._static_frame is not None:
+                frame_rgb = self._static_frame
+                self._dirty_static = False
+        elif self.mode == "telemetry":
+            if now_t - self._last_frame_ts >= 0.05:
+                self._last_frame_ts = now_t
+                frame_rgb = self._render_live_telemetry(now_t, cpu_pct)
+
+        if frame_rgb is not None:
+            glBindTexture(GL_TEXTURE_2D, self._tex_id)
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self._tex_w, self._tex_h, GL_RGB, GL_UNSIGNED_BYTE, np.ascontiguousarray(frame_rgb))
+            glBindTexture(GL_TEXTURE_2D, 0)
+
+    def ray_hits_screen(self, ray_o: np.ndarray, ray_d: np.ndarray) -> bool:
+        if self.mode == "none":
+            return False
+        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (4, 2))
+        unit = (0.72 if self.cube_count >= 4 else 1.25) * self.scale
+        half_w = (cols * unit) * 0.55
+        half_h = (rows * unit) * 0.55
+        center = np.array(self.anchor_pos, dtype=np.float64)
+        rad = math.sqrt(half_w * half_w + half_h * half_h)
+        oc = ray_o - center
+        b = float(np.dot(oc, ray_d))
+        c = float(np.dot(oc, oc) - rad * rad)
+        disc = b * b - c
+        return disc >= 0.0 and (-b + math.sqrt(max(0.0, disc))) > 0.1
+
+    def draw(self, now_t: float, cpu_pct: float, glow_mul: float, glow_thick: float) -> None:
+        if self.mode == "none":
             return
 
-        if self.paused and self._last_frame_ts > 0.0:
-            return
-        now = time.monotonic()
-        if (now - self._last_frame_ts) < self._frame_interval:
-            return
-        self._last_frame_ts = now
+        self._materialize = min(1.0, self._materialize + 0.085)
+        self._update_texture(now_t, cpu_pct)
 
-        frame: Optional[np.ndarray] = None
-        if self.mode == "video" and self._cap is not None:
-            try:
-                import cv2  # type: ignore
+        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (4, 2))
+        unit = (0.72 if self.cube_count >= 4 else 1.25) * self.scale
+        total_w = cols * unit
+        total_h = rows * unit
+        depth = 0.24 * self.scale
+        gap = 0.018 * self.scale
+        ease = 1.0 - (1.0 - self._materialize) ** 3
+        spread = (1.0 - ease) * 1.45
 
-                ok, bgr = self._cap.read()
-                if not ok and self.loop:
-                    self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                    ok, bgr = self._cap.read()
-                if ok and bgr is not None:
-                    resized = cv2.resize(bgr, (self._tex_w, self._tex_h), interpolation=cv2.INTER_LINEAR)
-                    frame = np.ascontiguousarray(resized[::-1, :, ::-1], dtype=np.uint8)
-            except Exception:
-                frame = None
+        obs, _, ice, _, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
+        ax, ay, az = self.anchor_pos
 
-        if frame is None:
-            frame = self._render_live_stark_feed(t, cpu_load)
-
-        glBindTexture(GL_TEXTURE_2D, self._tex_id)
-        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, self._tex_w, self._tex_h, GL_RGB, GL_UNSIGNED_BYTE, frame)
-        glBindTexture(GL_TEXTURE_2D, 0)
-
-    def draw(self, t: float, dt: float, cpu_load: float, internal_glow: float = 1.45) -> None:
-        target_m = 1.0 if self.mode != "none" else 0.0
-        self._materialize = lerp(self._materialize, target_m, 1.0 - math.exp(-7.5 * max(0.001, dt)))
-        if self._materialize <= 0.015:
-            return
-
-        self._update_texture(t, cpu_load)
-        if self._tex_id is None:
-            return
-
-        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (1, 1))
-        # Single cube is larger & hero-proportioned; multi-cube screens join cleanly
-        base_tile = 1.25 if self.cube_count == 1 else (0.95 if self.cube_count <= 4 else 0.74)
-        tile = base_tile * clamp(self.scale, 0.35, 3.0) * (0.65 + 0.35 * self._materialize)
-        depth = tile * (0.85 if self.cube_count == 1 else 0.38)
-        gap = tile * 0.026
-        total_w = cols * tile + (cols - 1) * gap
-        total_h = rows * tile + (rows - 1) * gap
-        x_start = self.pos[0] - total_w * 0.5
-        y_start = self.pos[1] - total_h * 0.5
-        z_front = self.pos[2] + depth * 0.5
-        z_back = self.pos[2] - depth * 0.5
-
-        body_rgb, _, hot_rgb, _, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
-        g = clamp(internal_glow, 0.2, 2.5)
-        alpha = self._materialize
-
-        glDisableClientState(GL_VERTEX_ARRAY)
+        glPushMatrix()
+        glTranslatef(ax, ay, az)
+        glRotatef(self.anchor_yaw, 0.0, 1.0, 0.0)
         glDisableClientState(GL_COLOR_ARRAY)
+
         glEnable(GL_DEPTH_TEST)
         glDepthMask(True)
-
-        # 1. Brushed dark-titanium 3D metallic cube housings
         glDisable(GL_TEXTURE_2D)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-        glBegin(GL_QUADS)
+        glDisable(GL_BLEND)
         for r in range(rows):
             for c in range(cols):
-                x0 = x_start + c * (tile + gap)
-                x1 = x0 + tile
-                y0 = y_start + r * (tile + gap)
-                y1 = y0 + tile
-                glColor4f(min(1.0, body_rgb[0] * 1.5), min(1.0, body_rgb[1] * 1.5), min(1.0, body_rgb[2] * 1.5), 0.92 * alpha)
-                glVertex3f(x0, y1, z_front); glVertex3f(x1, y1, z_front); glVertex3f(x1, y1, z_back); glVertex3f(x0, y1, z_back)
-                glColor4f(body_rgb[0] * 0.40, body_rgb[1] * 0.40, body_rgb[2] * 0.40, 0.92 * alpha)
-                glVertex3f(x0, y0, z_back); glVertex3f(x1, y0, z_back); glVertex3f(x1, y0, z_front); glVertex3f(x0, y0, z_front)
-                glColor4f(body_rgb[0] * 0.85, body_rgb[1] * 0.85, body_rgb[2] * 0.85, 0.90 * alpha)
-                glVertex3f(x0, y0, z_back); glVertex3f(x0, y0, z_front); glVertex3f(x0, y1, z_front); glVertex3f(x0, y1, z_back)
-                glVertex3f(x1, y0, z_front); glVertex3f(x1, y0, z_back); glVertex3f(x1, y1, z_back); glVertex3f(x1, y1, z_front)
-                glColor4f(body_rgb[0] * 0.55, body_rgb[1] * 0.55, body_rgb[2] * 0.55, 0.88 * alpha)
-                glVertex3f(x1, y0, z_back); glVertex3f(x0, y0, z_back); glVertex3f(x0, y1, z_back); glVertex3f(x1, y1, z_back)
-        glEnd()
+                cx = (c - (cols - 1) * 0.5) * (unit + spread * 0.45)
+                cy = ((rows - 1) * 0.5 - r) * (unit + spread * 0.45)
+                cz = -spread * (0.3 + 0.15 * ((c + r) % 3))
+                hw = unit * 0.5 - gap
+                hh = unit * 0.5 - gap
+                z0, z1 = cz - depth, cz
+                glBegin(GL_QUADS)
+                glColor4f(obs[0] * 1.35, obs[1] * 1.35, obs[2] * 1.35, 1.0)
+                glVertex3f(cx - hw, cy - hh, z0); glVertex3f(cx + hw, cy - hh, z0)
+                glVertex3f(cx + hw, cy + hh, z0); glVertex3f(cx - hw, cy + hh, z0)
+                glColor4f(obs[0] * 2.1, obs[1] * 2.1, obs[2] * 2.1, 1.0)
+                glVertex3f(cx - hw, cy + hh, z1); glVertex3f(cx + hw, cy + hh, z1)
+                glVertex3f(cx + hw, cy + hh, z0); glVertex3f(cx - hw, cy + hh, z0)
+                glColor4f(obs[0] * 0.9, obs[1] * 0.9, obs[2] * 0.9, 1.0)
+                glVertex3f(cx - hw, cy - hh, z0); glVertex3f(cx + hw, cy - hh, z0)
+                glVertex3f(cx + hw, cy - hh, z1); glVertex3f(cx - hw, cy - hh, z1)
+                glColor4f(obs[0] * 1.6, obs[1] * 1.6, obs[2] * 1.6, 1.0)
+                glVertex3f(cx - hw, cy - hh, z0); glVertex3f(cx - hw, cy - hh, z1)
+                glVertex3f(cx - hw, cy + hh, z1); glVertex3f(cx - hw, cy + hh, z0)
+                glVertex3f(cx + hw, cy - hh, z1); glVertex3f(cx + hw, cy - hh, z0)
+                glVertex3f(cx + hw, cy + hh, z0); glVertex3f(cx + hw, cy + hh, z1)
+                glEnd()
 
-        # 2. Seamless high-res display surface across the 1-to-12 joined front cube faces
         glEnable(GL_TEXTURE_2D)
         glBindTexture(GL_TEXTURE_2D, self._tex_id)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-        glColor4f(1.0, 1.0, 1.0, 0.98 * alpha)
-        glBegin(GL_QUADS)
+        glColor4f(1.0, 1.0, 1.0, 1.0)
+        z_front = 0.012
         for r in range(rows):
             for c in range(cols):
-                x0 = x_start + c * (tile + gap)
-                x1 = x0 + tile
-                y0 = y_start + r * (tile + gap)
-                y1 = y0 + tile
+                cx = (c - (cols - 1) * 0.5) * (unit + spread * 0.45)
+                cy = ((rows - 1) * 0.5 - r) * (unit + spread * 0.45)
+                cz = -spread * (0.3 + 0.15 * ((c + r) % 3)) + z_front
+                hw = unit * 0.5 - gap
+                hh = unit * 0.5 - gap
                 u0, u1 = c / float(cols), (c + 1) / float(cols)
                 v0, v1 = r / float(rows), (r + 1) / float(rows)
-                glTexCoord2f(u0, v0); glVertex3f(x0, y0, z_front + 0.002)
-                glTexCoord2f(u1, v0); glVertex3f(x1, y0, z_front + 0.002)
-                glTexCoord2f(u1, v1); glVertex3f(x1, y1, z_front + 0.002)
-                glTexCoord2f(u0, v1); glVertex3f(x0, y1, z_front + 0.002)
-        glEnd()
+                glBegin(GL_QUADS)
+                glTexCoord2f(u0, v1); glVertex3f(cx - hw, cy - hh, cz)
+                glTexCoord2f(u1, v1); glVertex3f(cx + hw, cy - hh, cz)
+                glTexCoord2f(u1, v0); glVertex3f(cx + hw, cy + hh, cz)
+                glTexCoord2f(u0, v0); glVertex3f(cx - hw, cy + hh, cz)
+                glEnd()
         glBindTexture(GL_TEXTURE_2D, 0)
         glDisable(GL_TEXTURE_2D)
 
-        # 3. Glowing silver-cyan metallic bevel seams
-        glDepthMask(False)
+        glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-        glLineWidth(clamp(1.6 * (0.7 + 0.3 * g), 1.2, 3.0))
-        glColor4f(hot_rgb[0], hot_rgb[1], hot_rgb[2], clamp(0.84 * alpha * (0.7 + 0.3 * g), 0.0, 1.0))
+        glLineWidth(clamp(1.25 * glow_thick, 0.8, 3.0))
+        glColor4f(ice[0], ice[1], ice[2], clamp(0.45 * glow_mul, 0.12, 0.88))
+        hw_all, hh_all = total_w * 0.5 + 0.04, total_h * 0.5 + 0.04
         glBegin(GL_LINES)
-        for r in range(rows):
-            for c in range(cols):
-                x0 = x_start + c * (tile + gap)
-                x1 = x0 + tile
-                y0 = y_start + r * (tile + gap)
-                y1 = y0 + tile
-                pts = [
-                    (x0, y0, z_front + 0.003), (x1, y0, z_front + 0.003), (x1, y1, z_front + 0.003), (x0, y1, z_front + 0.003),
-                    (x0, y0, z_back),          (x1, y0, z_back),          (x1, y1, z_back),          (x0, y1, z_back),
-                ]
-                for a_i, b_i in ((0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)):
-                    glVertex3f(*pts[a_i])
-                    glVertex3f(*pts[b_i])
+        for a, b in (
+            ((-hw_all, -hh_all, z_front + 0.01), (hw_all, -hh_all, z_front + 0.01)),
+            ((hw_all, -hh_all, z_front + 0.01), (hw_all, hh_all, z_front + 0.01)),
+            ((hw_all, hh_all, z_front + 0.01), (-hw_all, hh_all, z_front + 0.01)),
+            ((-hw_all, hh_all, z_front + 0.01), (-hw_all, -hh_all, z_front + 0.01)),
+        ):
+            glVertex3f(*a)
+            glVertex3f(*b)
         glEnd()
-        glDepthMask(True)
 
-        glEnableClientState(GL_VERTEX_ARRAY)
         glEnableClientState(GL_COLOR_ARRAY)
+        glPopMatrix()
 
 
-# ============================================================================
-# 4. CINEMA ANAMORPHIC OPTICAL BLOOM & GLARE PASS
-# ============================================================================
-
-
-class CinemaAnamorphicBloomPass:
-    """Combines crisp specular bloom with subtle cinema horizontal anamorphic lens glare."""
+class AnamorphicBloom:
+    """Filmic horizontal anamorphic lens streak + subtle cinema edge framing."""
 
     def __init__(self) -> None:
         self.tex_id: Optional[int] = None
-        self.tex_w: int = 0
-        self.tex_h: int = 0
-        self.failed: bool = False
+        self.tex_w = 0
+        self.tex_h = 0
+        self.failed = False
 
-    def release(self) -> None:
-        if self.tex_id is not None:
-            try:
-                glDeleteTextures([self.tex_id])
-            except Exception:
-                pass
-            self.tex_id = None
-        self.tex_w = self.tex_h = 0
-
-    def _ensure_texture(self, win_w: int, win_h: int) -> bool:
-        tw, th = next_pow2(max(64, win_w)), next_pow2(max(64, win_h))
-        if self.tex_id is not None and self.tex_w == tw and self.tex_h == th:
-            return True
-        self.release()
-        try:
-            self.tex_id = int(glGenTextures(1))
-            glBindTexture(GL_TEXTURE_2D, self.tex_id)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, None)
-            glBindTexture(GL_TEXTURE_2D, 0)
-            self.tex_w, self.tex_h = tw, th
-            return True
-        except Exception:
-            self.failed = True
-            self.release()
-            return False
-
-    def apply(self, win_w: int, win_h: int, strength: float, thickness: float, theme: str) -> None:
-        if self.failed or strength <= 0.01:
-            return
-        if not self._ensure_texture(win_w, win_h) or self.tex_id is None:
+    def apply(self, width: int, height: int, intensity: float, thickness: float) -> None:
+        if self.failed or width < 64 or height < 64 or intensity <= 0.01:
             return
         try:
-            _, edge_rgb, _, _, _ = COLOR_THEMES.get(theme, COLOR_THEMES["stark_blue"])
-            glDisable(GL_DEPTH_TEST)
+            if self.tex_id is None or self.tex_w != width or self.tex_h != height:
+                if self.tex_id is not None:
+                    glDeleteTextures([self.tex_id])
+                self.tex_id = int(glGenTextures(1))
+                self.tex_w, self.tex_h = width, height
+                glBindTexture(GL_TEXTURE_2D, self.tex_id)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+                glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, 0, 0, width, height, 0)
+            else:
+                glBindTexture(GL_TEXTURE_2D, self.tex_id)
+                glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, width, height)
+
+            glMatrixMode(GL_PROJECTION)
+            glPushMatrix()
+            glLoadIdentity()
+            glOrtho(0, width, 0, height, -1, 1)
+            glMatrixMode(GL_MODELVIEW)
+            glPushMatrix()
+            glLoadIdentity()
+
             glDisable(GL_FOG)
-            glDisableClientState(GL_VERTEX_ARRAY)
-            glDisableClientState(GL_COLOR_ARRAY)
+            glDisable(GL_DEPTH_TEST)
+            glDepthMask(False)
             glEnable(GL_TEXTURE_2D)
-            glBindTexture(GL_TEXTURE_2D, self.tex_id)
-            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, win_w, win_h)
-
-            glMatrixMode(GL_PROJECTION)
-            glPushMatrix()
-            glLoadIdentity()
-            glOrtho(0, win_w, 0, win_h, -1, 1)
-            glMatrixMode(GL_MODELVIEW)
-            glPushMatrix()
-            glLoadIdentity()
-
+            glEnable(GL_BLEND)
             glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-            u_max = win_w / float(self.tex_w)
-            v_max = win_h / float(self.tex_h)
-            th = clamp(float(thickness), 0.20, 2.50)
+            glDisableClientState(GL_COLOR_ARRAY)
 
-            # Tight radial specular bloom + subtle horizontal cinema anamorphic streak taps
-            taps = (
-                (1.5 * th, 0.0, 0.056),
-                (-1.5 * th, 0.0, 0.056),
-                (0.0, 1.5 * th, 0.050),
-                (0.0, -1.5 * th, 0.050),
-                (4.2 * th, 0.0, 0.034),
-                (-4.2 * th, 0.0, 0.034),
-                (9.5 * th, 0.0, 0.020),   # cinema horizontal anamorphic streak
-                (-9.5 * th, 0.0, 0.020),  # cinema horizontal anamorphic streak
-                (2.2 * th, 3.4 * th, 0.022),
-                (-2.2 * th, -3.4 * th, 0.022),
-            )
-            glBegin(GL_QUADS)
-            for ox, oy, a_base in taps:
-                a = clamp(a_base * strength, 0.0, 0.12)
-                glColor4f(0.48 + 0.52 * edge_rgb[0], 0.48 + 0.52 * edge_rgb[1], 0.48 + 0.52 * edge_rgb[2], a)
+            t = clamp(thickness, 0.2, 2.0)
+            a_base = clamp(0.082 * intensity, 0.0, 0.22)
+            # Wide horizontal anamorphic cinema streaks + soft vertical halo
+            offsets = [
+                (-6.0 * t, 0.0, a_base * 0.68, (0.72, 0.92, 1.0)),
+                (6.0 * t, 0.0, a_base * 0.68, (0.72, 0.92, 1.0)),
+                (-16.0 * t, 0.0, a_base * 0.40, (0.48, 0.84, 1.0)),
+                (16.0 * t, 0.0, a_base * 0.40, (0.48, 0.84, 1.0)),
+                (-30.0 * t, 0.0, a_base * 0.22, (0.32, 0.76, 1.0)),
+                (30.0 * t, 0.0, a_base * 0.22, (0.32, 0.76, 1.0)),
+                (0.0, 4.0 * t, a_base * 0.30, (0.80, 0.94, 1.0)),
+                (0.0, -4.0 * t, a_base * 0.30, (0.80, 0.94, 1.0)),
+            ]
+            for ox, oy, al, tint in offsets:
+                glColor4f(tint[0], tint[1], tint[2], al)
+                glBegin(GL_QUADS)
                 glTexCoord2f(0.0, 0.0); glVertex2f(ox, oy)
-                glTexCoord2f(u_max, 0.0); glVertex2f(win_w + ox, oy)
-                glTexCoord2f(u_max, v_max); glVertex2f(win_w + ox, win_h + oy)
-                glTexCoord2f(0.0, v_max); glVertex2f(ox, win_h + oy)
-            glEnd()
+                glTexCoord2f(1.0, 0.0); glVertex2f(width + ox, oy)
+                glTexCoord2f(1.0, 1.0); glVertex2f(width + ox, height + oy)
+                glTexCoord2f(0.0, 1.0); glVertex2f(ox, height + oy)
+                glEnd()
+
+            glEnableClientState(GL_COLOR_ARRAY)
+            glDisable(GL_TEXTURE_2D)
+            glDepthMask(True)
+            glEnable(GL_DEPTH_TEST)
+            glEnable(GL_FOG)
 
             glPopMatrix()
             glMatrixMode(GL_PROJECTION)
             glPopMatrix()
             glMatrixMode(GL_MODELVIEW)
-
-            glBindTexture(GL_TEXTURE_2D, 0)
-            glDisable(GL_TEXTURE_2D)
-            glEnableClientState(GL_VERTEX_ARRAY)
-            glEnableClientState(GL_COLOR_ARRAY)
-            glEnable(GL_FOG)
-            glEnable(GL_DEPTH_TEST)
         except Exception:
             self.failed = True
-
-
-# ============================================================================
-# 5. LIVE JSON + UDP CONTROL HUB
-# ============================================================================
 
 
 @dataclass
@@ -1177,59 +2461,80 @@ class InternalJsonControls:
     glow_thickness: Optional[float] = None
     internal_glow: Optional[float] = None
     bloom: Optional[bool] = None
-    display_mode: Optional[str] = None  # "none" | "video" | "image" | "text" | "telemetry"
-    display_cubes: Optional[int] = None  # 1, 2, 4, 6, 8, 9, 12
+
+    folder_path: Optional[str] = None
+    show_folder_cubes: Optional[bool] = None
+    load_batch_size: Optional[int] = None
+
+    display_mode: Optional[str] = None
+    display_cubes: Optional[int] = None
     video_path: Optional[str] = None
     image_path: Optional[str] = None
     display_title: Optional[str] = None
     display_text: Optional[str] = None
+    display_scale: Optional[float] = None
     video_paused: Optional[bool] = None
     video_loop: Optional[bool] = None
-    display_scale: Optional[float] = None
     clear_display: bool = False
-    zoom: Optional[float] = None
+
+    auto_orbit: Optional[bool] = None
+    cam_x: Optional[float] = None
+    cam_y: Optional[float] = None
+    cam_z: Optional[float] = None
     rot_x: Optional[float] = None
     rot_y: Optional[float] = None
-    pan_x: Optional[float] = None
-    pan_y: Optional[float] = None
-    auto_orbit: Optional[bool] = None
-    fullscreen: Optional[bool] = None
-    window_width: Optional[Any] = None
-    window_height: Optional[Any] = None
-    window_scale: Optional[float] = None
     reset_camera: bool = False
+
+    fullscreen: Optional[bool] = None
+    window_width: Any = None
+    window_height: Any = None
+    window_scale: Optional[float] = None
     exit_requested: bool = False
     revision: int = 0
 
 
-class InternalStateHub:
+class StateHub:
+    """Watches jarvis_internal_state.json and UDP :50556 for live runtime updates."""
+
     def __init__(self, state_path: str = STATE_FILE, udp_port: int = UDP_PORT) -> None:
         self.state_path = state_path
         self.udp_port = udp_port
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        self._last_json: Dict[str, Any] = {}
         self.controls = InternalJsonControls()
-        self.cpu_pct: float = 0.0
+        self._last_json: Dict[str, Any] = {}
+        self.cpu_pct: float = 15.0
 
     def apply_payload(self, payload: Dict[str, Any], changed_keys: Optional[List[str]] = None) -> None:
+        if not isinstance(payload, dict):
+            return
         keys = set(changed_keys) if changed_keys is not None else set(payload.keys())
+        if not keys:
+            return
+
         with self._lock:
             c = self.controls
             changed = False
 
             if "internal_color" in keys and isinstance(payload.get("internal_color"), str):
-                ic = payload["internal_color"].strip().lower()
-                if ic in COLOR_THEMES:
-                    c.internal_color = ic
+                col = payload["internal_color"].strip().lower()
+                if col in COLOR_THEMES:
+                    c.internal_color = col
                     changed = True
 
-            if "glow_level" in keys or "glow" in keys:
-                gl_raw = payload.get("glow_level", payload.get("glow"))
-                if isinstance(gl_raw, str) and gl_raw.strip().upper() in GLOW_LEVEL_PRESETS:
-                    c.glow_level = gl_raw.strip().upper()
-                    c.bloom = (c.glow_level != "OFF")
+            if "glow_level" in keys and isinstance(payload.get("glow_level"), str):
+                glv = payload["glow_level"].strip().upper()
+                if glv in GLOW_LEVEL_PRESETS:
+                    c.glow_level = glv
                     changed = True
+
+            if "glow_thickness" in keys and isinstance(payload.get("glow_thickness"), (int, float)):
+                c.glow_thickness = clamp(float(payload["glow_thickness"]), 0.20, 2.00)
+                changed = True
+
+            if "internal_glow" in keys and isinstance(payload.get("internal_glow"), (int, float)):
+                c.internal_glow = clamp(float(payload["internal_glow"]), 0.0, 2.5)
+                changed = True
 
             if "bloom" in keys:
                 b = _parse_bool(payload.get("bloom"))
@@ -1237,59 +2542,27 @@ class InternalStateHub:
                     c.bloom = b
                     changed = True
 
-            if "glow_thickness" in keys:
-                gt = payload.get("glow_thickness")
-                if isinstance(gt, str) and gt.strip().upper() in GLOW_THICKNESS_PRESETS:
-                    c.glow_thickness = GLOW_THICKNESS_PRESETS[gt.strip().upper()]
-                    changed = True
-                elif isinstance(gt, (int, float)):
-                    c.glow_thickness = clamp(float(gt), 0.20, 2.50)
-                    changed = True
-
-            if "internal_glow" in keys and isinstance(payload.get("internal_glow"), (int, float)):
-                c.internal_glow = clamp(float(payload["internal_glow"]), 0.20, 2.50)
+            if "folder_path" in keys and isinstance(payload.get("folder_path"), str):
+                c.folder_path = payload["folder_path"].strip()
                 changed = True
 
-            if "clear_display" in keys and _parse_bool(payload.get("clear_display")) is True:
-                c.clear_display = True
-                c.display_mode = "none"
-                changed = True
-
-            if "display_mode" in keys and isinstance(payload.get("display_mode"), str):
-                dm = payload["display_mode"].strip().lower()
-                if dm in ("none", "off", "video", "image", "text", "telemetry"):
-                    c.display_mode = "none" if dm == "off" else dm
+            if "show_folder_cubes" in keys:
+                b = _parse_bool(payload.get("show_folder_cubes"))
+                if b is not None:
+                    c.show_folder_cubes = b
                     changed = True
 
-            if "display_cubes" in keys or "video_cubes" in keys:
-                dc = payload.get("display_cubes", payload.get("video_cubes"))
-                if isinstance(dc, (int, float)):
-                    c.display_cubes = int(clamp(float(dc), 1, 12))
+            if "load_batch_size" in keys and isinstance(payload.get("load_batch_size"), (int, float)):
+                c.load_batch_size = int(clamp(int(payload["load_batch_size"]), 1, 30))
+                changed = True
+
+            for cube_key in ("display_cubes", "screen_cubes"):
+                if cube_key in keys and isinstance(payload.get(cube_key), (int, float)):
+                    c.display_cubes = int(clamp(int(payload[cube_key]), 1, 12))
                     changed = True
 
-            if "video_path" in keys and isinstance(payload.get("video_path"), str):
-                vp = payload["video_path"].strip()
-                c.video_path = vp
-                if vp and "display_mode" not in keys:
-                    c.display_mode = "video"
-                changed = True
-
-            if "image_path" in keys and isinstance(payload.get("image_path"), str):
-                ip = payload["image_path"].strip()
-                c.image_path = ip
-                if ip and "display_mode" not in keys:
-                    c.display_mode = "image"
-                changed = True
-
-            if "display_title" in keys and isinstance(payload.get("display_title"), str):
-                c.display_title = payload["display_title"]
-                changed = True
-
-            if "display_text" in keys and isinstance(payload.get("display_text"), str):
-                dt_txt = payload["display_text"]
-                c.display_text = dt_txt
-                if dt_txt.strip() and "display_mode" not in keys:
-                    c.display_mode = "text"
+            if "display_scale" in keys and isinstance(payload.get("display_scale"), (int, float)):
+                c.display_scale = clamp(float(payload["display_scale"]), 0.4, 2.5)
                 changed = True
 
             if "video_paused" in keys:
@@ -1304,32 +2577,55 @@ class InternalStateHub:
                     c.video_loop = b
                     changed = True
 
-            if "display_scale" in keys or "video_scale" in keys:
-                ds = payload.get("display_scale", payload.get("video_scale"))
-                if isinstance(ds, (int, float)):
-                    c.display_scale = clamp(float(ds), 0.35, 3.0)
+            if "clear_display" in keys and _parse_bool(payload.get("clear_display")) is True:
+                c.clear_display = True
+                c.display_mode = "none"
+                changed = True
+
+            if "display_mode" in keys and isinstance(payload.get("display_mode"), str):
+                dm = payload["display_mode"].strip().lower()
+                if dm in ("none", "off", "hide", "hidden", ""):
+                    c.display_mode = "none"
+                    c.clear_display = True
+                    changed = True
+                elif dm in ("video", "image", "text", "telemetry"):
+                    c.display_mode = dm
                     changed = True
 
-            if "zoom" in keys and isinstance(payload.get("zoom"), (int, float)):
-                c.zoom = clamp(float(payload["zoom"]), -400.0, 400.0)
+            if "video_path" in keys and isinstance(payload.get("video_path"), str):
+                vp = payload["video_path"].strip()
+                c.video_path = vp
+                if vp:
+                    c.display_mode = "video"
+                    changed = True
+
+            if "image_path" in keys and isinstance(payload.get("image_path"), str):
+                ip = payload["image_path"].strip()
+                c.image_path = ip
+                if ip:
+                    c.display_mode = "image"
+                    changed = True
+
+            if "display_title" in keys and isinstance(payload.get("display_title"), str):
+                c.display_title = payload["display_title"]
                 changed = True
-            if "rot_x" in keys and isinstance(payload.get("rot_x"), (int, float)):
-                c.rot_x = clamp(float(payload["rot_x"]), -85.0, 85.0)
-                changed = True
-            if "rot_y" in keys and isinstance(payload.get("rot_y"), (int, float)):
-                c.rot_y = float(payload["rot_y"])
-                changed = True
-            if "pan_x" in keys and isinstance(payload.get("pan_x"), (int, float)):
-                c.pan_x = float(payload["pan_x"])
-                changed = True
-            if "pan_y" in keys and isinstance(payload.get("pan_y"), (int, float)):
-                c.pan_y = float(payload["pan_y"])
-                changed = True
+
+            if "display_text" in keys and isinstance(payload.get("display_text"), str):
+                dt = payload["display_text"]
+                c.display_text = dt
+                if dt.strip():
+                    c.display_mode = "text"
+                    changed = True
 
             if "auto_orbit" in keys:
                 b = _parse_bool(payload.get("auto_orbit"))
                 if b is not None:
                     c.auto_orbit = b
+                    changed = True
+
+            for fld in ("cam_x", "cam_y", "cam_z", "rot_x", "rot_y"):
+                if fld in keys and isinstance(payload.get(fld), (int, float)):
+                    setattr(c, fld, float(payload[fld]))
                     changed = True
 
             if "fullscreen" in keys:
@@ -1374,11 +2670,11 @@ class InternalStateHub:
     def snapshot(self) -> Tuple[InternalJsonControls, float]:
         with self._lock:
             cp = InternalJsonControls(**self.controls.__dict__)
-            self.controls.zoom = None
+            self.controls.cam_x = None
+            self.controls.cam_y = None
+            self.controls.cam_z = None
             self.controls.rot_x = None
             self.controls.rot_y = None
-            self.controls.pan_x = None
-            self.controls.pan_y = None
             self.controls.reset_camera = False
             self.controls.clear_display = False
             return cp, self.cpu_pct
@@ -1389,13 +2685,17 @@ class InternalStateHub:
                 with open(self.state_path, "w", encoding="utf-8") as f:
                     json.dump(
                         {
+                            "version": APP_VERSION,
                             "internal_color": "stark_blue",
                             "glow_level": "HIGH",
-                            "glow_thickness": 0.75,
+                            "glow_thickness": 0.78,
                             "internal_glow": 1.45,
                             "bloom": True,
+                            "folder_path": "",
+                            "show_folder_cubes": True,
+                            "load_batch_size": PARALLEL_BATCH_SIZE,
                             "display_mode": "none",
-                            "display_cubes": 1,
+                            "display_cubes": 8,
                             "video_path": "",
                             "image_path": "",
                             "display_title": "STARK DATA ARCHIVE",
@@ -1437,8 +2737,14 @@ class InternalStateHub:
                     if mod != last_mod:
                         last_mod = mod
                         with open(self.state_path, "r", encoding="utf-8") as f:
-                            data = json.load(f)
+                            raw_txt = f.read().strip()
+                        if not raw_txt:
+                            data: Dict[str, Any] = {"display_mode": "none", "clear_display": True, "show_folder_cubes": True}
+                        else:
+                            data = json.loads(raw_txt)
                         if isinstance(data, dict):
+                            if len(data) == 0:
+                                data = {"display_mode": "none", "clear_display": True, "show_folder_cubes": True}
                             changed = [k for k, v in data.items() if self._last_json.get(k) != v]
                             self._last_json = dict(data)
                             self.apply_payload(data, changed_keys=changed)
@@ -1476,43 +2782,46 @@ class InternalStateHub:
                 pass
 
 
-# ============================================================================
-# 6. MAIN STANDALONE INTERNAL 3D CYBERSPACE ENGINE
-# ============================================================================
+class JarvisInternalApp:
+    """Main standalone application loop."""
 
-
-class JarvisInternalEngine:
     def __init__(self) -> None:
         self.width = 0
         self.height = 0
-        self._windowed_size: Tuple[int, int] = (960, 600)
+        self._windowed_size: Tuple[int, int] = (1120, 680)
         self._window_scale: float = DEFAULT_WINDOW_SCALE
         self.fullscreen = False
+        self.fov_deg = 58.0
 
         self.theme = "stark_blue"
         self.glow_level = "HIGH"
-        self.glow_thickness = 0.75
+        self.glow_thickness = 0.78
         self.internal_glow = 1.45
         self.show_bloom = True
-        self.auto_orbit = False  # Strictly stationary unless explicitly enabled in JSON
+        self.auto_orbit = False
+        self.show_folder_cubes = True
+        self.preferred_video_cubes = 8
 
-        self.cam_z = 4.2
-        self.cam_z_target = 4.2
-        self.pan_x = 0.0
-        self.pan_y = 0.0
-        self.pan_x_target = 0.0
-        self.pan_y_target = 0.0
-        self.rot_x = 6.0
+        self.cam_x = 0.0
+        self.cam_y = 0.0
+        self.cam_z = 0.0
+        self.cam_x_target = 0.0
+        self.cam_y_target = 0.0
+        self.cam_z_target = 0.0
+        self.rot_x = 2.0
         self.rot_y = 0.0
         self.vel_x = 0.0
         self.vel_y = 0.0
+
         self.left_down = False
         self.right_down = False
+        self._left_drag_dist: float = 0.0
 
-        self.hub = InternalStateHub(STATE_FILE, UDP_PORT)
-        self.world = UnlimitedCyberspaceWorld(chunk_size=5.8, radius_chunks=2, theme=self.theme)
-        self.display = OnDemandHoloDisplay()
-        self.bloom = CinemaAnamorphicBloomPass()
+        self.hub = StateHub(STATE_FILE, UDP_PORT)
+        self.world = CyberspaceWorld(chunk_size=8.4, radius_chunks=3, theme=self.theme)
+        self.gallery = FolderCubeGallery(folder_path=SCRIPT_DIR, batch_size=PARALLEL_BATCH_SIZE)
+        self.display = HoloCubeDisplay()
+        self.bloom = AnamorphicBloom()
         self._last_rev = -1
 
     def _setup_gl(self) -> None:
@@ -1532,7 +2841,7 @@ class JarvisInternalEngine:
         glEnable(GL_FOG)
         glFogi(GL_FOG_MODE, GL_EXP2)
         glFogfv(GL_FOG_COLOR, (ctypes.c_float * 4)(bg[0], bg[1], bg[2], 1.0))
-        glFogf(GL_FOG_DENSITY, 0.072)
+        glFogf(GL_FOG_DENSITY, 0.032)
         glHint(GL_FOG_HINT, GL_NICEST)
 
     def _apply_display_mode(self, width: int, height: int, fullscreen: bool) -> None:
@@ -1558,6 +2867,69 @@ class JarvisInternalEngine:
         self.display._tex_id = None
         self.display._dirty_static = True
         self.world.reupload_all()
+        self.gallery.reupload_all()
+
+    def _screen_ray_world(self, mx: int, my: int) -> Tuple[np.ndarray, np.ndarray]:
+        w = max(1, self.width)
+        h = max(1, self.height)
+        aspect = w / float(h)
+        tan_half = math.tan(math.radians(self.fov_deg * 0.5))
+        ndc_x = (2.0 * mx / float(w)) - 1.0
+        ndc_y = 1.0 - (2.0 * my / float(h))
+
+        v_cam = np.array([ndc_x * aspect * tan_half, ndc_y * tan_half, -1.0], dtype=np.float64)
+        v_cam /= np.linalg.norm(v_cam)
+
+        rx = math.radians(-self.rot_x)
+        ry = math.radians(-self.rot_y)
+        cx, sx = math.cos(rx), math.sin(rx)
+        cy, sy = math.cos(ry), math.sin(ry)
+
+        x1 = v_cam[0]
+        y1 = v_cam[1] * cx - v_cam[2] * sx
+        z1 = v_cam[1] * sx + v_cam[2] * cx
+        wx = x1 * cy + z1 * sy
+        wy = y1
+        wz = -x1 * sy + z1 * cy
+
+        ray_d = np.array([wx, wy, wz], dtype=np.float64)
+        ray_d /= np.linalg.norm(ray_d)
+        ray_o = np.array([self.cam_x, self.cam_y, self.cam_z], dtype=np.float64)
+        return ray_o, ray_d
+
+    def _on_left_click(self, mx: int, my: int) -> None:
+        ray_o, ray_d = self._screen_ray_world(mx, my)
+
+        if self.show_folder_cubes:
+            hit_cube = self.gallery.pick(ray_o, ray_d, world=self.world)
+            if hit_cube is not None:
+                self.display.place_in_front_of(self.cam_x, self.cam_y, self.cam_z, self.rot_x, self.rot_y, dist=3.0)
+                if hit_cube.kind == "video":
+                    cubes_n = int(clamp(self.preferred_video_cubes, 4, 12))
+                    self.gallery.set_expanded_file(hit_cube.file_path)
+                    self.display.show_video(hit_cube.file_path, cubes=cubes_n, with_audio=True)
+                elif hit_cube.kind == "image":
+                    self.gallery.set_expanded_file(hit_cube.file_path)
+                    self.display.show_image(hit_cube.file_path, cubes=4)
+                elif hit_cube.kind == "audio":
+                    self.gallery.set_expanded_file(hit_cube.file_path)
+                    self.display.show_text(
+                        f"Playing audio:\n{hit_cube.filename}\n\nSize: {hit_cube.size_str}\n\nClick empty space to stop.",
+                        title="AUDIO PLAYBACK",
+                        cubes=4,
+                    )
+                    self.display._audio.play(hit_cube.file_path, loop=self.display.loop)
+                elif hit_cube.kind == "other":
+                    self.gallery.set_expanded_file(hit_cube.file_path)
+                    self.display.show_text(hit_cube.filename, title="FILE", cubes=4)
+                else:
+                    self.gallery.set_expanded_file(hit_cube.file_path)
+                    self.display.show_file_text(hit_cube.file_path, cubes=6)
+                return
+
+        if self.display.mode != "none" and not self.display.ray_hits_screen(ray_o, ray_d):
+            self.display.clear()
+            self.gallery.set_expanded_file("")
 
     def _apply_controls(self, ctrl: InternalJsonControls) -> bool:
         if ctrl.exit_requested:
@@ -1575,7 +2947,6 @@ class JarvisInternalEngine:
         if ctrl.glow_level is not None and ctrl.glow_level in GLOW_LEVEL_PRESETS:
             self.glow_level = ctrl.glow_level
             self.show_bloom = (ctrl.glow_level != "OFF")
-
         if ctrl.bloom is not None:
             self.show_bloom = ctrl.bloom
         if ctrl.glow_thickness is not None:
@@ -1583,50 +2954,62 @@ class JarvisInternalEngine:
         if ctrl.internal_glow is not None:
             self.internal_glow = ctrl.internal_glow
 
+        if ctrl.folder_path is not None:
+            self.gallery.set_folder(ctrl.folder_path)
+        if ctrl.show_folder_cubes is not None:
+            self.show_folder_cubes = ctrl.show_folder_cubes
+        if ctrl.load_batch_size is not None:
+            self.gallery.batch_size = int(clamp(ctrl.load_batch_size, 1, 30))
+
         if ctrl.video_paused is not None:
-            self.display.paused = ctrl.video_paused
+            self.display.set_paused(ctrl.video_paused)
         if ctrl.video_loop is not None:
             self.display.loop = ctrl.video_loop
         if ctrl.display_scale is not None:
             self.display.scale = ctrl.display_scale
         if ctrl.display_cubes is not None:
+            self.preferred_video_cubes = int(clamp(ctrl.display_cubes, 4, 12))
             self.display.set_cube_count(ctrl.display_cubes)
 
-        # On-demand display switching (video / image / text / telemetry / none)
         if ctrl.clear_display or ctrl.display_mode == "none":
             self.display.clear()
-        elif ctrl.display_mode == "video":
-            self.display.show_video(ctrl.video_path or "", cubes=ctrl.display_cubes)
-        elif ctrl.display_mode == "image":
-            self.display.show_image(ctrl.image_path or "", cubes=ctrl.display_cubes)
-        elif ctrl.display_mode == "text":
-            self.display.show_text(ctrl.display_text or "", title=ctrl.display_title, cubes=ctrl.display_cubes)
-        elif ctrl.display_mode == "telemetry":
-            self.display.show_telemetry(cubes=ctrl.display_cubes)
+            self.gallery.set_expanded_file("")
+        elif ctrl.display_mode in ("video", "image", "text", "telemetry"):
+            self.display.place_in_front_of(self.cam_x, self.cam_y, self.cam_z, self.rot_x, self.rot_y, dist=3.0)
+            if ctrl.display_mode == "video":
+                self.gallery.set_expanded_file(ctrl.video_path or "")
+                self.display.show_video(ctrl.video_path or "", cubes=ctrl.display_cubes, with_audio=True)
+            elif ctrl.display_mode == "image":
+                self.gallery.set_expanded_file(ctrl.image_path or "")
+                self.display.show_image(ctrl.image_path or "", cubes=ctrl.display_cubes)
+            elif ctrl.display_mode == "text":
+                self.gallery.set_expanded_file("")
+                self.display.show_text(ctrl.display_text or "", title=ctrl.display_title, cubes=ctrl.display_cubes)
+            elif ctrl.display_mode == "telemetry":
+                self.gallery.set_expanded_file("")
+                self.display.show_telemetry(cubes=ctrl.display_cubes)
 
         if ctrl.auto_orbit is not None:
             self.auto_orbit = ctrl.auto_orbit
 
         if ctrl.reset_camera:
-            self.cam_z_target = 4.2
-            self.pan_x_target = 0.0
-            self.pan_y_target = 0.0
-            self.rot_x = 6.0
+            self.cam_x_target = self.cam_y_target = self.cam_z_target = 0.0
+            self.rot_x = 2.0
             self.rot_y = 0.0
             self.vel_x = self.vel_y = 0.0
 
-        if ctrl.zoom is not None:
-            self.cam_z_target = ctrl.zoom
+        if ctrl.cam_x is not None:
+            self.cam_x_target = ctrl.cam_x
+        if ctrl.cam_y is not None:
+            self.cam_y_target = ctrl.cam_y
+        if ctrl.cam_z is not None:
+            self.cam_z_target = ctrl.cam_z
         if ctrl.rot_x is not None:
             self.rot_x = ctrl.rot_x
             self.vel_x = 0.0
         if ctrl.rot_y is not None:
             self.rot_y = ctrl.rot_y
             self.vel_y = 0.0
-        if ctrl.pan_x is not None:
-            self.pan_x_target = ctrl.pan_x
-        if ctrl.pan_y is not None:
-            self.pan_y_target = ctrl.pan_y
 
         if ctrl.window_scale is not None:
             self._window_scale = ctrl.window_scale
@@ -1647,6 +3030,25 @@ class JarvisInternalEngine:
 
         return True
 
+    def _fly_forward(self, delta: float) -> None:
+        rx = math.radians(self.rot_x)
+        ry = math.radians(self.rot_y)
+        fx = math.sin(ry) * math.cos(rx)
+        fy = -math.sin(rx)
+        fz = -math.cos(ry) * math.cos(rx)
+        step = delta * 1.15
+        self.cam_x_target += fx * step
+        self.cam_y_target += fy * step
+        self.cam_z_target += fz * step
+
+    def _strafe_pan(self, dx_px: float, dy_px: float) -> None:
+        ry = math.radians(self.rot_y)
+        right_x, right_z = math.cos(ry), math.sin(ry)
+        scale = 0.012
+        self.cam_x_target -= right_x * dx_px * scale
+        self.cam_z_target -= right_z * dx_px * scale
+        self.cam_y_target += dy_px * scale
+
     def _handle_events(self) -> bool:
         for ev in pygame.event.get():
             if ev.type == QUIT:
@@ -1658,54 +3060,60 @@ class JarvisInternalEngine:
                 glViewport(0, 0, self.width, self.height)
                 self.bloom.tex_id = None
             elif MOUSEWHEEL_EVENT is not None and ev.type == MOUSEWHEEL_EVENT:
-                step = max(0.35, abs(self.cam_z_target) * 0.14)
-                self.cam_z_target -= float(ev.y) * step
+                self._fly_forward(float(ev.y))
             elif ev.type == MOUSEBUTTONDOWN:
                 if ev.button == 1:
                     self.left_down = True
+                    self._left_drag_dist = 0.0
                 elif ev.button in (2, 3):
                     self.right_down = True
                 elif MOUSEWHEEL_EVENT is None and ev.button == 4:
-                    self.cam_z_target -= max(0.35, abs(self.cam_z_target) * 0.14)
+                    self._fly_forward(1.0)
                 elif MOUSEWHEEL_EVENT is None and ev.button == 5:
-                    self.cam_z_target += max(0.35, abs(self.cam_z_target) * 0.14)
+                    self._fly_forward(-1.0)
             elif ev.type == MOUSEBUTTONUP:
                 if ev.button == 1:
                     self.left_down = False
+                    if self._left_drag_dist < 6.0:
+                        self._on_left_click(ev.pos[0], ev.pos[1])
                 elif ev.button in (2, 3):
                     self.right_down = False
             elif ev.type == MOUSEMOTION:
+                dx, dy = ev.rel
                 if self.left_down:
-                    self.vel_x = ev.rel[1] * 0.32
-                    self.vel_y = ev.rel[0] * 0.32
-                    self.rot_x = clamp(self.rot_x + self.vel_x, -85.0, 85.0)
-                    self.rot_y += self.vel_y
+                    self._left_drag_dist += math.hypot(dx, dy)
+                    self.rot_y += dx * 0.30
+                    self.rot_x = clamp(self.rot_x + dy * 0.28, -86.0, 86.0)
+                    self.vel_y = dx * 0.07
+                    self.vel_x = dy * 0.06
                 elif self.right_down:
-                    p_sc = max(0.005, abs(self.cam_z) * 0.0022)
-                    self.pan_x_target += ev.rel[0] * p_sc
-                    self.pan_y_target -= ev.rel[1] * p_sc
+                    self._strafe_pan(float(dx), float(dy))
+                elif self.show_folder_cubes:
+                    now_h = time.monotonic()
+                    if now_h - getattr(self, "_last_hover_ts", 0.0) >= 0.06:
+                        self._last_hover_ts = now_h
+                        ray_o, ray_d = self._screen_ray_world(ev.pos[0], ev.pos[1])
+                        self.gallery.update_hover(ray_o, ray_d, world=self.world)
         return True
 
     def run(self) -> None:
         pygame.init()
-        pygame.font.init()
+        pygame.display.set_caption(f"J.A.R.V.I.S. Internal 3D v{APP_VERSION}")
+        pygame.display.gl_set_attribute(pygame.GL_DEPTH_SIZE, 24)
+        pygame.display.gl_set_attribute(pygame.GL_DOUBLEBUFFER, 1)
+
         init_w, init_h = detect_screen_window_size(self._window_scale)
-        self.width, self.height = init_w, init_h
-        self._windowed_size = (init_w, init_h)
-        pygame.display.set_mode((self.width, self.height), DOUBLEBUF | OPENGL | RESIZABLE)
-        pygame.display.set_caption("J.A.R.V.I.S. Internal 3D Cyberspace v1.1")
+        self._apply_display_mode(init_w, init_h, False)
 
-        self._setup_gl()
-        self.world.ensure_atlas()
+        # Start both watchers off-thread so the window renders immediately on frame 1
         self.hub.start()
-        clock = pygame.time.Clock()
-        sim_time = 0.0
-        print(f"[J.A.R.V.I.S. Internal v1.1] Window {self.width}x{self.height} | Watching {STATE_FILE} & UDP :{UDP_PORT}")
+        self.gallery.start()
 
+        clock = pygame.time.Clock()
         try:
             while True:
                 dt = min(clock.tick(TARGET_FPS) / 1000.0, 0.05)
-                sim_time += dt
+                now_t = time.monotonic()
 
                 if not self._handle_events():
                     break
@@ -1714,21 +3122,26 @@ class JarvisInternalEngine:
                 if not self._apply_controls(ctrl):
                     break
 
-                k = 1.0 - math.exp(-9.0 * dt)
-                self.cam_z = lerp(self.cam_z, self.cam_z_target, k)
-                self.pan_x = lerp(self.pan_x, self.pan_x_target, k)
-                self.pan_y = lerp(self.pan_y, self.pan_y_target, k)
-
                 if not self.left_down:
-                    self.rot_x = clamp(self.rot_x + self.vel_x, -85.0, 85.0)
                     self.rot_y += self.vel_y
-                    damp = math.exp(-5.5 * dt)
-                    self.vel_x *= damp
-                    self.vel_y *= damp
+                    self.rot_x = clamp(self.rot_x + self.vel_x, -86.0, 86.0)
+                    self.vel_x *= 0.86
+                    self.vel_y *= 0.86
+                    if abs(self.vel_x) < 0.002:
+                        self.vel_x = 0.0
+                    if abs(self.vel_y) < 0.002:
+                        self.vel_y = 0.0
                     if self.auto_orbit:
-                        self.rot_y += 5.0 * dt
+                        self.rot_y += 6.0 * dt
 
-                self.world.update_around(-self.pan_x, -self.pan_y, self.cam_z)
+                lerp = min(1.0, dt * 8.5)
+                self.cam_x += (self.cam_x_target - self.cam_x) * lerp
+                self.cam_y += (self.cam_y_target - self.cam_y) * lerp
+                self.cam_z += (self.cam_z_target - self.cam_z) * lerp
+
+                self.world.update_around(self.cam_x, self.cam_y, self.cam_z)
+                if self.show_folder_cubes:
+                    self.gallery.update(now_t, self.cam_x, self.cam_y, self.cam_z, world=self.world)
 
                 _, _, _, _, bg = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
                 glClearColor(bg[0], bg[1], bg[2], 1.0)
@@ -1736,38 +3149,38 @@ class JarvisInternalEngine:
 
                 glMatrixMode(GL_PROJECTION)
                 glLoadIdentity()
-                gluPerspective(52.0, self.width / max(1, self.height), 0.05, 160.0)
+                gluPerspective(self.fov_deg, max(1, self.width) / float(max(1, self.height)), 0.10, 280.0)
 
                 glMatrixMode(GL_MODELVIEW)
                 glLoadIdentity()
-                glTranslatef(self.pan_x, self.pan_y, -self.cam_z)
                 glRotatef(self.rot_x, 1.0, 0.0, 0.0)
                 glRotatef(self.rot_y, 0.0, 1.0, 0.0)
+                glTranslatef(-self.cam_x, -self.cam_y, -self.cam_z)
 
-                glow_mult, glow_dual = GLOW_LEVEL_PRESETS.get(self.glow_level, (0.88, True))
-                self.world.draw(self.glow_thickness, self.show_bloom and glow_dual)
-                self.display.draw(sim_time, dt, cpu_pct, internal_glow=self.internal_glow)
+                self.world.draw(self.cam_x, self.cam_y, self.cam_z, now_t)
 
-                if self.show_bloom and glow_mult > 0.01:
-                    self.bloom.apply(
-                        self.width,
-                        self.height,
-                        strength=glow_mult * clamp(self.internal_glow * 0.85, 0.3, 2.2),
-                        thickness=self.glow_thickness,
-                        theme=self.theme,
-                    )
+                glow_mul, bloom_preset = GLOW_LEVEL_PRESETS.get(self.glow_level, (1.10, 1.05))
+                eff_glow = glow_mul * self.internal_glow
+                if self.show_folder_cubes:
+                    self.gallery.draw(glow_mul=eff_glow, world=self.world, cam_x=self.cam_x, cam_y=self.cam_y, cam_z=self.cam_z)
+
+                self.display.draw(now_t, cpu_pct, eff_glow, self.glow_thickness)
+
+                if self.show_bloom and bloom_preset > 0.01:
+                    self.bloom.apply(self.width, self.height, bloom_preset * self.internal_glow, self.glow_thickness)
 
                 pygame.display.flip()
         finally:
             self.hub.stop()
-            self.bloom.release()
-            self.world.release()
             self.display.release()
+            self.gallery.release()
+            self.world.release()
             pygame.quit()
 
 
 def main() -> None:
-    JarvisInternalEngine().run()
+    app = JarvisInternalApp()
+    app.run()
 
 
 if __name__ == "__main__":
