@@ -1,0 +1,84 @@
+{
+  "version": "1.0",
+  "internal_color": "stark_blue",
+  "glow_level": "HIGH",
+  "glow_thickness": 0.78,
+  "internal_glow": 1.45,
+  "bloom": true,
+  "folder_path": "",
+  "show_folder_cubes": true,
+  "display_mode": "none",
+  "display_cubes": 12,
+  "video_path": "",
+  "image_path": "",
+  "display_title": "STARK DATA ARCHIVE",
+  "display_text": "",
+  "display_scale": 1.0,
+  "video_paused": false,
+  "video_loop": true,
+  "clear_display": false,
+  "auto_orbit": false,
+  "fullscreen": false,
+  "window_width": "auto",
+  "window_height": "auto",
+  "window_scale": 0.78,
+  "reset_camera": false,
+  "exit": false,
+  "_examples": {
+    "play_video_on_12_cubes_with_audio": {
+      "video_path": "C:/Users/YourName/Videos/clip.mp4",
+      "display_cubes": 12,
+      "video_loop": true,
+      "video_paused": false
+    },
+    "show_video_or_image_on_24_cubes": {
+      "image_path": "C:/Users/YourName/Pictures/blueprint.png",
+      "display_cubes": 24
+    },
+    "show_image_on_4_joined_cubes": {
+      "image_path": "C:/Users/YourName/Pictures/blueprint.png",
+      "display_cubes": 4
+    },
+    "show_text_on_6_cubes": {
+      "display_title": "MARK XLIII DIAGNOSTICS",
+      "display_text": "Power output: 98.4%\nThruster calibration nominal.\nAll telemetry channels online.",
+      "display_cubes": 6
+    },
+    "show_live_telemetry_screen": {
+      "display_mode": "telemetry",
+      "display_cubes": 6
+    },
+    "close_screen_and_show_folder_cubes": {
+      "clear_display": true,
+      "display_mode": "none",
+      "show_folder_cubes": true
+    },
+    "watch_custom_media_folder": {
+      "folder_path": "D:/Media/JarvisFiles",
+      "show_folder_cubes": true,
+      "display_mode": "none"
+    },
+    "switch_theme_and_glow": {
+      "internal_color": "jarvis_gold",
+      "glow_level": "MEDIUM",
+      "glow_thickness": 0.65,
+      "internal_glow": 1.2
+    },
+    "available_cube_counts": [4, 6, 8, 9, 12, 15, 16, 18, 20, 24],
+    "available_themes": [
+      "stark_blue",
+      "ultron_ice",
+      "jarvis_gold",
+      "ultron_crimson",
+      "vibranium_violet",
+      "emerald_matrix"
+    ],
+    "available_glow_levels": [
+      "OFF",
+      "LOW",
+      "MEDIUM",
+      "HIGH",
+      "ULTRA"
+    ]
+  }
+}
