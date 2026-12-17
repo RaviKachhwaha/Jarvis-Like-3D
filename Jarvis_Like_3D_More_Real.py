@@ -1,26 +1,13 @@
 #!/usr/bin/env python3
 """
-J.A.R.V.I.S. 3D HOLOGRAM — *Avengers: Age of Ultron* Movie-Matched Edition
+J.A.R.V.I.S. 3D — v1.0
+----------------------
+Real-time OpenGL spherical hologram engine driven by `jarvis_state.json`
+(or UDP 127.0.0.1:50555), live PC hardware telemetry (`psutil`), and
+mouse camera controls (Left-Drag rotate, Right/Middle-Drag pan, Scroll zoom).
 
-Dependencies (exact same 4 packages as base prototype):
+Requirements:
     pip install pygame PyOpenGL numpy psutil
-
-Interactive Controls:
-    Left-Click + Drag  : Smooth 3D orbit around J.A.R.V.I.S.
-    Mouse Wheel / +/-  : Continuous deep zoom in / out (0.06 .. 38.0)
-    1 - 9, 0           : Instant J.A.R.V.I.S. modes (Idle, Speaking, Listening, etc.)
-    G                  : Jump to a random structurally morphed state (0 .. 76,799)
-    N / B              : Next / Previous state
-    P                  : Cycle 3D structural choreography (10 distinct formations)
-    [ / ]              : Decrease / Increase energy intensity (0 .. 7)
-    T                  : Cycle fiery Stark orange / gold thermal tone (5 tones)
-    Q                  : Cycle VFX tier (LOW / MEDIUM / HIGH / ULTRA / CINEMA)
-    V                  : Toggle real-time cinema optical bloom
-    Space              : Toggle auto-orbit
-    H                  : Toggle Stark HUD overlay
-    R                  : Reset camera
-    F / F11            : Toggle fullscreen
-    Esc                : Exit
 """
 
 from __future__ import annotations
@@ -44,36 +31,6 @@ import pygame
 from pygame.locals import (
     DOUBLEBUF,
     FULLSCREEN,
-    KEYDOWN,
-    K_0,
-    K_1,
-    K_2,
-    K_3,
-    K_4,
-    K_5,
-    K_6,
-    K_7,
-    K_8,
-    K_9,
-    K_EQUALS,
-    K_ESCAPE,
-    K_F11,
-    K_KP_MINUS,
-    K_KP_PLUS,
-    K_LEFTBRACKET,
-    K_MINUS,
-    K_RIGHTBRACKET,
-    K_SPACE,
-    K_b,
-    K_f,
-    K_g,
-    K_h,
-    K_n,
-    K_p,
-    K_q,
-    K_r,
-    K_t,
-    K_v,
     MOUSEBUTTONDOWN,
     MOUSEBUTTONUP,
     MOUSEMOTION,
@@ -94,6 +51,7 @@ from OpenGL.GL import (
     GL_LINE_SMOOTH,
     GL_LINE_SMOOTH_HINT,
     GL_LINES,
+    GL_LINE_STRIP,
     GL_LINEAR,
     GL_MODELVIEW,
     GL_NICEST,
@@ -158,15 +116,36 @@ from OpenGL.GLU import gluPerspective
 
 MOUSEWHEEL_EVENT = getattr(pygame, "MOUSEWHEEL", None)
 
+# Glow level presets: (bloom_strength_multiplier, enable_dual_pass_line_halo)
+GLOW_LEVEL_PRESETS: Dict[str, Tuple[float, bool]] = {
+    "OFF": (0.0, False),
+    "LOW": (0.20, False),
+    "MEDIUM": (0.42, True),
+    "HIGH": (0.72, True),
+    "ULTRA": (1.10, True),
+}
+
+GLOW_THICKNESS_PRESETS: Dict[str, float] = {
+    "THIN": 0.40,
+    "LOW": 0.45,
+    "MEDIUM": 0.68,
+    "NORMAL": 0.68,
+    "HIGH": 1.10,
+    "THICK": 1.35,
+    "ULTRA": 1.85,
+}
+
 
 # ============================================================================
 # 1. CONFIGURATION, EXACT MOVIE FIERY ORANGE-GOLD PALETTE & 5 VFX TIERS
 # ============================================================================
 
-WINDOW_WIDTH = 1280
-WINDOW_HEIGHT = 800
+DEFAULT_WINDOW_SCALE = 0.85
+MIN_WINDOW_WIDTH = 320
+MIN_WINDOW_HEIGHT = 240
 TARGET_FPS = 60
 STATE_FILE = "jarvis_state.json"
+CATALOG_FILE = "jarvis_events_catalog.json"
 UDP_HOST = "127.0.0.1"
 UDP_PORT = 50555
 
@@ -715,50 +694,54 @@ def synthesize_behavior_physics(sig: JarvisStateSignature) -> BehaviorPhysics:
     phys.tilt_z = math.cos(d_idx * 0.88) * 22.0
     phys.shell_twist = math.sin(d_idx * 1.7) * 35.0
 
-    # 10 DRAMATIC 3D STRUCTURAL FORMATIONS (so pressing G / P visibly transforms J.A.R.V.I.S.!)
+    # True spherical concentric choreography: NEVER squash or slim the orb.
+    # All state changes happen through concentric shell separation, gimbal tilt,
+    # counter-rotating rings, lightning arcs, ripples, and data-stream cadence.
+    phys.morph_sx, phys.morph_sy, phys.morph_sz = 1.0, 1.0, 1.0
     p = sig.pattern
     if p == "stark_sphere":
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.00, 1.00, 1.00, 1.04
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.00, 1.00, 1.00, 1.02
     elif p == "cloud_burst":
-        # Frame 00:56 billowing outward golden horizontal data-cloud expansion!
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 0.92, 1.34, 1.24, 1.42
-        phys.morph_sx, phys.morph_sy, phys.morph_sz = 1.26, 0.84, 1.22
-        phys.streak_stretch *= 1.85
-        phys.ripple_amp = max(phys.ripple_amp, 0.56)
+        # Spherical outward holographic bloom with energy ripples
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 0.94, 1.22, 1.18, 1.32
+        phys.streak_stretch *= 1.55
+        phys.ripple_amp = max(phys.ripple_amp, 0.52)
     elif p == "equatorial_platter":
-        # Wide spinning hard-drive platter formation
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.10, 1.18, 1.12, 1.22
-        phys.morph_sx, phys.morph_sy, phys.morph_sz = 1.28, 0.58, 1.28
-        phys.speed_rings *= 1.35
+        # High-speed equatorial ring lock with crisp horizontal data glints
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.04, 0.96, 1.14, 1.18
+        phys.speed_rings *= 1.65
+        phys.streak_stretch *= 1.40
     elif p == "vertical_gyro":
-        # Tall vertical counter-rotating twin-gyro formation
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.06, 0.92, 1.08, 1.18
-        phys.morph_sx, phys.morph_sy, phys.morph_sz = 0.78, 1.34, 0.78
-        phys.speed_crest *= -1.45
+        # Counter-rotating spherical gimbal shells (zero vertical slimming)
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.04, 0.98, 1.08, 1.14
+        phys.speed_crest *= -1.60
+        phys.shell_twist += 48.0
     elif p == "core_collapse":
-        # Ultra-dense tight glowing golden nucleus
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.22, 0.72, 0.76, 0.80
-        phys.core_brightness = min(1.38, phys.core_brightness * 1.18)
+        # Tight, focused inner iris concentration
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.12, 0.82, 0.86, 0.90
+        phys.core_brightness = min(1.36, phys.core_brightness * 1.15)
     elif p == "crest_bloom":
-        # Outer asymmetric arc-crests flare far beyond the inner core
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 0.88, 0.96, 1.18, 1.46
-        phys.shell_twist += 42.0
+        # Outer block-arch gantry flares wide around a steady core
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 0.94, 0.98, 1.12, 1.34
+        phys.shell_twist += 36.0
     elif p == "matrix_curtain":
-        # Dense horizontal data-matrix curtain (frame 00:16)
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 0.96, 1.16, 0.96, 1.08
-        phys.morph_sx, phys.morph_sy, phys.morph_sz = 1.12, 1.04, 1.12
-        phys.streak_stretch *= 1.45
+        # Rich concentric data-shell expansion
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 0.96, 1.12, 1.02, 1.08
+        phys.streak_stretch *= 1.35
     elif p == "polar_scanner":
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.00, 1.04, 1.12, 1.16
+        # Active optical perimeter scan ring
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.00, 1.03, 1.10, 1.14
         phys.scan_amp = max(phys.scan_amp, 0.92)
         phys.scan_speed = 2.4
     elif p == "helix_vortex":
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.04, 1.10, 1.14, 1.24
-        phys.speed_matrix *= 1.55
-        phys.speed_rings *= -1.40
-        phys.shell_twist -= 55.0
+        # Rapid counter-rotating nested simulation shells
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.03, 1.08, 1.12, 1.20
+        phys.speed_matrix *= 1.65
+        phys.speed_rings *= -1.55
+        phys.shell_twist -= 52.0
     elif p == "quantum_lock":
-        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.14, 0.88, 1.02, 0.94
+        # Steady, aligned high-precision core lock
+        phys.core_scale, phys.matrix_scale, phys.rings_scale, phys.crest_scale = 1.08, 0.92, 1.00, 0.96
         phys.tilt_x *= 0.25
         phys.tilt_z *= 0.25
 
@@ -938,7 +921,7 @@ class HoloLayer:
             gc = self.colors.copy()
             gc[:, 1] *= 0.72
             gc[:, 2] *= 0.36
-            gc[:, 3] = np.clip(gc[:, 3] * 0.26, 0.0, 0.34)
+            gc[:, 3] = np.clip(gc[:, 3] * 0.17, 0.0, 0.22)
             self.glow_colors = np.ascontiguousarray(gc, dtype=np.float32)
 
     def upload_vbo(self) -> None:
@@ -974,7 +957,7 @@ class HoloLayer:
         self.vbo_col = None
         self.vbo_glow_col = None
 
-    def draw(self, allow_dual_pass: bool = True) -> None:
+    def draw(self, allow_dual_pass: bool = True, glow_thickness: float = 0.68) -> None:
         if self.vertex_count == 0:
             return
         if self.vbo_pos is not None:
@@ -1009,7 +992,7 @@ class HoloLayer:
                     glBindBuffer(GL_ARRAY_BUFFER, 0)
                 else:
                     glColorPointer(4, GL_FLOAT, 0, self.glow_colors)
-                glLineWidth(self.glow_width)
+                glLineWidth(max(1.0, self.glow_width * glow_thickness))
                 glDrawArrays(GL_LINES, 0, self.vertex_count)
 
             if self.vbo_col is not None:
@@ -1067,7 +1050,7 @@ class HardwareOpticalBloomPass:
             self.release()
             return False
 
-    def apply(self, win_w: int, win_h: int, strength: float = 1.0) -> None:
+    def apply(self, win_w: int, win_h: int, strength: float = 0.42, thickness: float = 0.68) -> None:
         if self.failed or strength <= 0.01:
             return
         if not self._ensure_texture(win_w, win_h) or self.tex_id is None:
@@ -1090,24 +1073,25 @@ class HardwareOpticalBloomPass:
             glBlendFunc(GL_SRC_ALPHA, GL_ONE)
             u_max = win_w / float(self.tex_w)
             v_max = win_h / float(self.tex_h)
+            th = clamp(float(thickness), 0.15, 3.0)
 
-            # Tight cinema orange-gold halation kernel (keeps crisp detail + rich glow)
+            # Controlled cinema orange-gold halation kernel scaled by glow_level & glow_thickness
             taps = (
-                (1.8, 0.0, 0.075),
-                (-1.8, 0.0, 0.075),
-                (0.0, 1.8, 0.075),
-                (0.0, -1.8, 0.075),
-                (4.6, 0.0, 0.042),
-                (-4.6, 0.0, 0.042),
-                (2.3, 4.0, 0.036),
-                (-2.3, 4.0, 0.036),
-                (2.3, -4.0, 0.036),
-                (-2.3, -4.0, 0.036),
+                (1.5 * th, 0.0, 0.055),
+                (-1.5 * th, 0.0, 0.055),
+                (0.0, 1.5 * th, 0.055),
+                (0.0, -1.5 * th, 0.055),
+                (3.8 * th, 0.0, 0.030),
+                (-3.8 * th, 0.0, 0.030),
+                (2.0 * th, 3.4 * th, 0.025),
+                (-2.0 * th, 3.4 * th, 0.025),
+                (2.0 * th, -3.4 * th, 0.025),
+                (-2.0 * th, -3.4 * th, 0.025),
             )
 
             glBegin(GL_QUADS)
             for ox, oy, a_base in taps:
-                a = clamp(a_base * strength, 0.0, 0.12)
+                a = clamp(a_base * strength, 0.0, 0.11)
                 glColor4f(1.0, 0.72, 0.28, a)
                 glTexCoord2f(0.0, 0.0)
                 glVertex2f(ox, oy)
@@ -1208,67 +1192,125 @@ def _build_transparent_nucleus(
     profile: QualityProfile, rng: np.random.Generator
 ) -> Tuple[HoloLayer, HoloLayer]:
     """
-    Layers 0 & 1: Tight, crisp, transparent golden-orange nucleus (`r = 0.14 .. 0.66`)
-    matching the iconic see-through glowing eye/heart in frames 00:54 and 01:02!
+    Layers 0 & 1: EXACT 4K Lab & Ultron-Awakening Hollow Concentric Iris Core
+    (`r = 0.22 .. 0.68`) + SUPER-BRIGHT TWIN-PARALLEL RADIAL LIGHTNING/ENERGY
+    SPOKE-BEAMS (`r = 0.24 .. 2.78`)!
+    Directly matched to frames 00:55.000, 00:58.000, 01:02.500 & Animal Logic close-up:
+      - Dead center is HOLLOW & TRANSPARENT (zero blinding sun-ball)
+      - Thick, super-bright golden-white concentric iris rings frame the hollow eye
+      - Bold, incandescent straight & twin-parallel radial lightning/spoke beams
+        blast outward from the iris ring across the transparent gap to the outer rim!
     """
     tv: List[np.ndarray] = []
     tc: List[np.ndarray] = []
     lv: List[np.ndarray] = []
     lc: List[np.ndarray] = []
 
-    # Nested precision concentric core rings across 4 tilted planes
-    for r_mid, hw, rx, ry, rz, temp, alpha in (
-        (0.18, 0.032, 0.0, 0.0, 0.0, 0.98, 0.42),
-        (0.30, 0.036, 58.0, 22.0, 14.0, 0.93, 0.34),
-        (0.44, 0.042, -52.0, -34.0, 28.0, 0.86, 0.28),
-        (0.58, 0.045, 22.0, 72.0, -40.0, 0.80, 0.22),
-    ):
+    segs = max(56, profile.ring_segments // 2)
+
+    # 1) Bold luminous hollow concentric iris rings (frontal + equatorial + 3D depth)
+    iris_specs = [
+        # (rad, hw, rx, ry, rz, temp, s_alpha, l_alpha)
+        (0.24, 0.036, 90.0, 0.0, 0.0, 0.98, 0.72, 0.98),
+        (0.32, 0.032, 90.0, 7.0, 0.0, 0.92, 0.58, 0.92),
+        (0.42, 0.038, 90.0, -6.0, 0.0, 0.86, 0.52, 0.88),
+        (0.54, 0.044, 90.0, 5.0, 0.0, 0.78, 0.46, 0.84),
+        (0.66, 0.040, 88.0, -8.0, 4.0, 0.72, 0.40, 0.78),
+        # Equatorial & 3D depth iris rings so orbiting 360° preserves the hollow iris
+        (0.28, 0.028, 16.0, 0.0, -7.0, 0.92, 0.46, 0.82),
+        (0.46, 0.034, 18.0, 18.0, 8.0, 0.80, 0.38, 0.74),
+        (0.58, 0.034, 86.0, 46.0, -10.0, 0.74, 0.34, 0.70),
+    ]
+    for r_mid, hw, rx, ry, rz, temp, s_alpha, l_alpha in iris_specs:
         rot = rot_matrix_xyz(rx, ry, rz)
-        v, c = feathered_arc_ribbon_tris(r_mid, hw, 0.0, 2.0 * math.pi, 48, temp, temp - 0.20, alpha, 0.012, taper_ends=False)
+        v, c = feathered_arc_ribbon_tris(r_mid, hw, 0.0, 2.0 * math.pi, segs, temp, clamp(temp - 0.28, 0.16, 0.84), s_alpha, 0.010, taper_ends=False)
         tv.append(v @ rot.T)
         tc.append(c)
-
-        rv = arc_line_strip(r_mid, 0.0, 2.0 * math.pi, 48) @ rot.T
+        rv = arc_line_strip(r_mid, 0.0, 2.0 * math.pi, segs) @ rot.T
         lv.append(rv)
-        lc.append(make_rgba(jarvis_gold_gradient(np.full(len(rv), 0.98, dtype=np.float32)), 0.78))
+        lc.append(make_rgba(jarvis_gold_gradient(np.full(len(rv), clamp(temp + 0.06, 0.45, 1.0), dtype=np.float32)), l_alpha))
 
-    # Compact orthogonal glowing micro-cube heart (`r = 0.12 .. 0.64`)
-    step = 0.13
-    coord_set = set()
-    placed: List[Tuple[int, int, int]] = []
-    attempts = 0
-    while len(placed) < profile.core_blocks and attempts < profile.core_blocks * 12:
-        attempts += 1
-        ix, iy, iz = int(rng.integers(-5, 6)), int(rng.integers(-5, 6)), int(rng.integers(-5, 6))
-        if (ix, iy, iz) in coord_set:
-            continue
-        pos = np.array([ix * step, iy * step, iz * step], dtype=np.float32)
-        d = float(np.linalg.norm(pos))
-        if d < 0.10 or d > 0.66:
-            continue
-        coord_set.add((ix, iy, iz))
-        placed.append((ix, iy, iz))
-        base_s = float(rng.uniform(0.032, 0.068))
-        sz = np.array([base_s * float(rng.uniform(0.9, 2.0)), base_s, base_s], dtype=np.float32)
-        temp = clamp(0.98 - (d / 0.72) * 0.34, 0.54, 1.00)
-        bt, bc, bl, blc = make_core_data_box(pos, sz, temp, face_alpha=0.16, edge_alpha=0.60)
-        tv.append(bt)
-        tc.append(bc)
-        lv.append(bl)
-        lc.append(blc)
+    # 2) BOLD, INCANDESCENT RADIAL LIGHTNING STRIKES & TWIN-PARALLEL SPOKE-BEAMS!
+    # Directly matched to frame 00:55.000 & Animal Logic close-up still!
+    spoke_angles = [
+        # (azimuth_deg, elev_deg, r_end, twin_pair, has_jagged_bolt)
+        (108.0, 4.0, 2.86, True, True),
+        (68.0, -5.0, 2.82, True, True),
+        (158.0, 10.0, 2.74, True, True),
+        (18.0, -8.0, 2.76, True, True),
+        (216.0, 7.0, 2.80, True, True),
+        (272.0, -4.0, 2.84, True, True),
+        (322.0, 9.0, 2.76, True, True),
+        (190.0, -12.0, 2.70, False, True),
+        # 3D depth radial beams angled into/out of Z so orbiting shows full 3D radial lightning!
+        (45.0, 46.0, 2.68, True, True),
+        (135.0, -44.0, 2.68, True, True),
+        (235.0, 50.0, 2.66, True, True),
+        (315.0, -48.0, 2.70, True, True),
+    ]
+    for az_d, el_d, r_end, is_twin, has_bolt in spoke_angles:
+        az, el = math.radians(az_d), math.radians(el_d)
+        d = np.array([math.cos(az) * math.cos(el), math.sin(az) * math.cos(el), math.sin(el)], dtype=np.float32)
+        d /= max(1e-6, float(np.linalg.norm(d)))
+        up = np.array([0.0, 0.0, 1.0], dtype=np.float32) if abs(d[2]) < 0.85 else np.array([0.0, 1.0, 0.0], dtype=np.float32)
+        perp = np.cross(d, up)
+        perp /= max(1e-6, float(np.linalg.norm(perp)))
+        perp2 = np.cross(d, perp)
 
-    # Golden bus-traces connecting adjacent core blocks
-    bus_v: List[np.ndarray] = []
-    for ix, iy, iz in placed:
-        p0 = np.array([ix * step, iy * step, iz * step], dtype=np.float32)
-        for dx, dy, dz in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
-            if (ix + dx, iy + dy, iz + dz) in coord_set:
-                bus_v.append(p0)
-                bus_v.append(np.array([(ix + dx) * step, (iy + dy) * step, (iz + dz) * step], dtype=np.float32))
-    if bus_v:
-        bv = np.vstack(bus_v).astype(np.float32)
-        lv.append(bv)
-        lc.append(make_rgba(jarvis_gold_gradient(np.full(len(bv), 0.90, dtype=np.float32)), 0.44))
+        offsets = (-0.036, 0.036) if is_twin else (0.0,)
+        for off in offsets:
+            p0 = d * 0.26 + perp * off
+            p1 = d * r_end + perp * (off * 2.1)
+            n_st = 14
+            ts = np.linspace(0.0, 1.0, n_st, dtype=np.float32)
+            pts = p0[None, :] * (1.0 - ts[:, None]) + p1[None, :] * ts[:, None]
+
+            # Bright glowing beam core line
+            seg_v = np.empty(((n_st - 1) * 2, 3), dtype=np.float32)
+            seg_v[0::2] = pts[:-1]
+            seg_v[1::2] = pts[1:]
+            u_c = np.repeat(ts[:-1], 2)
+            lv.append(seg_v)
+            lc.append(make_rgba(jarvis_gold_gradient(0.99 - 0.24 * u_c), 0.96 - 0.28 * u_c))
+
+            # Visible luminous energy ribbon along each radial beam (two crossed quads so visible from all 3D angles!)
+            for p_axis in (perp, perp2):
+                w = (0.018 + 0.022 * ts)[:, None]
+                top = pts + p_axis[None, :] * w
+                bot = pts - p_axis[None, :] * w
+                col_rib = make_rgba(jarvis_gold_gradient(0.92 - 0.30 * ts), 0.56 - 0.26 * ts)
+                rv, rc = _quad_strip_to_tris(top, bot, col_rib, col_rib)
+                tv.append(rv)
+                tc.append(rc)
+
+        # High-voltage crackling golden-white lightning bolt hugging the radial spoke!
+        if has_bolt:
+            n_j = 16
+            ts = np.linspace(0.0, 1.0, n_j, dtype=np.float32)
+            jpts = np.empty((n_j, 3), dtype=np.float32)
+            for k, t_val in enumerate(ts):
+                env = math.sin(float(t_val) * math.pi)
+                jpts[k] = (
+                    d * lerp(0.28, r_end * 0.98, float(t_val))
+                    + perp * float(rng.uniform(-0.095, 0.095)) * env
+                    + perp2 * float(rng.uniform(-0.075, 0.075)) * env
+                )
+            jv = np.empty(((n_j - 1) * 2, 3), dtype=np.float32)
+            jv[0::2] = jpts[:-1]
+            jv[1::2] = jpts[1:]
+            lv.append(jv)
+            lc.append(make_rgba(jarvis_gold_gradient(np.full(len(jv), 0.98, dtype=np.float32)), 0.92))
+
+        # Incandescent golden-white node flares where radial spokes cross the concentric ring-walls
+        for r_node in (0.44, 0.66, 1.62, 1.88, 2.24, 2.52, 2.74):
+            if r_node > r_end:
+                continue
+            np_pt = d * r_node
+            ns = 0.048 if r_node < 1.0 else 0.056
+            for ax in (perp, perp2, d):
+                seg = np.vstack((np_pt - ax * ns, np_pt + ax * ns))
+                lv.append(seg)
+                lc.append(make_rgba(jarvis_gold_gradient(np.array([1.0, 1.0], dtype=np.float32)), 0.94))
 
     return (
         HoloLayer(
@@ -1276,10 +1318,10 @@ def _build_transparent_nucleus(
             primitive=GL_TRIANGLES,
             vertices=np.vstack(tv),
             colors=np.vstack(tc),
-            speed_y=0.54,
-            speed_x=0.14,
-            breath_factor=0.08,
-            shell_norm=0.10,
+            speed_y=0.20,
+            speed_x=0.02,
+            breath_factor=0.05,
+            shell_norm=0.15,
             group="core",
         ),
         HoloLayer(
@@ -1287,13 +1329,13 @@ def _build_transparent_nucleus(
             primitive=GL_LINES,
             vertices=np.vstack(lv),
             colors=np.vstack(lc),
-            speed_y=0.54,
-            speed_x=0.14,
-            line_width=1.35,
+            speed_y=0.20,
+            speed_x=0.02,
+            line_width=2.10,
             glow_pass=True,
-            glow_width=2.8,
-            breath_factor=0.08,
-            shell_norm=0.10,
+            glow_width=4.0,
+            breath_factor=0.05,
+            shell_norm=0.15,
             group="core",
         ),
     )
@@ -1303,70 +1345,174 @@ def _build_horizontal_data_bar_matrix_curtains(
     profile: QualityProfile, rng: np.random.Generator
 ) -> Tuple[HoloLayer, HoloLayer, HoloLayer]:
     """
-    Layers 2, 3 & 4: THE #1 SIGNATURE VISUAL OF *AGE OF ULTRON* FRAMES 00:16, 00:20, 00:23!
-    Thousands of razor-sharp, glowing fiery-orange & bright-gold horizontal/latitudinal
-    segmented data-bars, telemetry chips, and micro-dash strips wrapping 3 counter-rotating
-    concentric spherical shells (`r = 0.65 .. 2.52`).
+    Layers 2, 3 & 4: EXACT 2-fps Lab Close-Up Architecture (`00:18.5-00:23.5`, `00:57.5-01:02.5`):
+      - `inner_data_matrix`: THE BOLD, WIDE, LUMINOUS MAIN RING-TUNNEL BAND (`r = 1.50 .. 2.08`)
+        packed with thick glowing orange-gold rectangular code-blocks & luminous layered ribbons!
+      - `mid_data_matrix`: THE PROMINENT TILTED EQUATORIAL HORIZONTAL DATA-BELT (`r = 1.85 .. 2.72`)
+        streaming with bright golden-white horizontal light-bars + iconic left data-ray!
+      - `outer_data_matrix`: CHUNKY GLOWING OUTER CURVED CODE-BLOCKS & RADIAL SPIKY BARCODE DASHES
+        (`r = 2.18 .. 2.92`) matching the lab close-up top-arch & right rim!
     """
-    groups = [
-        ("inner_data_matrix", 0.65, 1.38, 0.44, 0.06, -0.05, 0.30),
-        ("mid_data_matrix", 1.24, 1.98, -0.34, -0.08, 0.06, 0.56),
-        ("outer_data_matrix", 1.82, 2.52, 0.24, 0.05, 0.08, 0.80),
-    ]
-    bars_per_group = max(180, profile.matrix_bars // 3)
     out_layers: List[HoloLayer] = []
 
-    for g_name, r_lo, r_hi, sy, sx, sz, s_norm in groups:
-        tv: List[np.ndarray] = []
-        tc: List[np.ndarray] = []
+    # Layer 2: BOLD LUMINOUS MAIN RING-WALL BAND (`r = 1.48 .. 2.08`) — leaves CLEAN transparent gap at `r = 0.72..1.44`!
+    tv1: List[np.ndarray] = []
+    tc1: List[np.ndarray] = []
+    # Wide glowing fiery-orange main ring-band (frames 00:57.5, 00:58.5, 01:02.0, 01:02.5!)
+    for r_wall, hw, rx, ry, rz, temp, alpha in (
+        (1.62, 0.145, 90.0, 4.0, 0.0, 0.64, 0.44),
+        (1.86, 0.165, 90.0, -5.0, 0.0, 0.72, 0.48),
+        (1.74, 0.125, 86.0, 36.0, -6.0, 0.58, 0.36),
+        (1.82, 0.125, 94.0, -38.0, 8.0, 0.56, 0.34),
+    ):
+        rot = rot_matrix_xyz(rx, ry, rz)
+        # 2-3 bold broken luminous band segments (with subtle gaps)
+        for seg_i in range(3):
+            a0 = seg_i * 2.10 + float(rng.uniform(-0.15, 0.15))
+            a1 = a0 + float(rng.uniform(1.35, 1.85))
+            bv, bc = feathered_arc_ribbon_tris(r_wall, hw, a0, a1, 36, temp, clamp(temp - 0.24, 0.16, 0.80), alpha, 0.010)
+            tv1.append(bv @ rot.T)
+            tc1.append(bc)
 
-        # Create crisp curved horizontal segmented data-bars distributed across spherical shells
-        for i in range(bars_per_group):
-            # Cluster into subtle latitude bands just like the real movie lab close-up!
-            u = rng.random()
-            rad = lerp(r_lo, r_hi, u)
-            lat = math.asin(clamp(float(rng.uniform(-0.92, 0.92)), -0.98, 0.98))
-            lon = float(rng.uniform(0.0, 2.0 * math.pi))
+    # Chunky glowing golden-orange rectangular code-bricks packed along the main ring-wall (`r = 1.48 .. 2.08`)
+    n1 = max(320, profile.matrix_bars // 3)
+    for i in range(n1):
+        rad = float(rng.uniform(1.48, 2.08))
+        ang = float(rng.uniform(0.0, 2.0 * math.pi))
+        fam = i % 3
+        if fam == 0:
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-10.0, 10.0)), float(rng.uniform(-16.0, 16.0)), float(rng.uniform(-6.0, 6.0)))
+        elif fam == 1:
+            rot = rot_matrix_xyz(16.0 + float(rng.uniform(-8.0, 8.0)), float(rng.uniform(0.0, 360.0)), -6.0 + float(rng.uniform(-8.0, 8.0)))
+        else:
+            sign = 1.0 if (i % 6 < 3) else -1.0
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-14.0, 14.0)), sign * float(rng.uniform(28.0, 52.0)), float(rng.uniform(-10.0, 10.0)))
+        is_hot = rng.random() < 0.24
+        span = float(rng.uniform(0.035, 0.12)) if is_hot else float(rng.uniform(0.06, 0.26))
+        hw = float(rng.uniform(0.028, 0.072)) if is_hot else float(rng.uniform(0.018, 0.052))
+        temp = clamp(0.92 if is_hot else float(rng.uniform(0.46, 0.82)), 0.34, 0.99)
+        alpha = 0.86 if is_hot else float(rng.uniform(0.46, 0.74))
+        bv, bc = tapered_arc_ribbon_tris(rad - hw, rad + hw, ang, ang + span, 2, temp, clamp(temp - 0.14, 0.20, 0.86), alpha, alpha * 0.72, taper_ends=False)
+        tv1.append(bv @ rot.T)
+        tc1.append(bc)
 
-            r_ring = rad * math.cos(lat)
-            y_pos = rad * math.sin(lat)
-            if r_ring < 0.12:
-                continue
-
-            # Crisp rectangular horizontal data-bar arc (short sharp dash or longer telemetry strip)
-            is_bright_chip = rng.random() < 0.16
-            arc_span = float(rng.uniform(0.04, 0.18)) if is_bright_chip else float(rng.uniform(0.06, 0.32))
-            bar_h = float(rng.uniform(0.018, 0.052)) if is_bright_chip else float(rng.uniform(0.010, 0.032))
-
-            # Build curved horizontal strip sitting tangentially on the sphere at (r_ring, y_pos)
-            a0, a1 = lon, lon + arc_span
-            am = 0.5 * (a0 + a1)
-            angs = np.array([a0, am, a1], dtype=np.float32)
-            ca, sa = np.cos(angs), np.sin(angs)
-            p_top = np.column_stack((ca * r_ring, np.full(3, y_pos + bar_h * 0.5, dtype=np.float32), sa * r_ring)).astype(np.float32)
-            p_bot = np.column_stack((ca * r_ring, np.full(3, y_pos - bar_h * 0.5, dtype=np.float32), sa * r_ring)).astype(np.float32)
-
-            temp = clamp((0.88 if is_bright_chip else lerp(0.76, 0.44, u)) + float(rng.uniform(-0.08, 0.14)), 0.30, 1.00)
-            alpha = (0.68 if is_bright_chip else lerp(0.46, 0.26, u)) * float(rng.uniform(0.65, 1.25))
-            c = make_rgba(jarvis_gold_gradient(np.full(3, temp, dtype=np.float32)), alpha)
-            bv, bc = _quad_strip_to_tris(p_top, p_bot, c, c)
-            tv.append(bv)
-            tc.append(bc)
-
-        out_layers.append(
-            HoloLayer(
-                name=g_name,
-                primitive=GL_TRIANGLES,
-                vertices=np.vstack(tv),
-                colors=np.vstack(tc),
-                speed_y=sy,
-                speed_x=sx,
-                speed_z=sz,
-                breath_factor=0.05,
-                shell_norm=s_norm,
-                group="matrix",
-            )
+    out_layers.append(
+        HoloLayer(
+            name="inner_data_matrix",
+            primitive=GL_TRIANGLES,
+            vertices=np.vstack(tv1),
+            colors=np.vstack(tc1),
+            speed_y=0.30,
+            speed_x=0.02,
+            breath_factor=0.05,
+            shell_norm=0.52,
+            group="matrix",
         )
+    )
+
+    # Layer 3: PROMINENT TILTED EQUATORIAL HORIZONTAL DATA-BELT + STREAMING GOLDEN LIGHT-BARS (Lab frames 00:19-00:22!)
+    tv2: List[np.ndarray] = []
+    tc2: List[np.ndarray] = []
+    eq_tilt = rot_matrix_xyz(16.0, 0.0, -7.0)
+    for r_belt, hw, temp, alpha in (
+        (1.94, 0.085, 0.60, 0.44),
+        (2.18, 0.105, 0.72, 0.54),
+        (2.42, 0.095, 0.80, 0.56),
+        (2.64, 0.070, 0.66, 0.44),
+    ):
+        bv, bc = feathered_arc_ribbon_tris(r_belt, hw, 0.0, 2.0 * math.pi, 64, temp, clamp(temp - 0.24, 0.14, 0.80), alpha, 0.008, taper_ends=False)
+        tv2.append(bv @ eq_tilt.T)
+        tc2.append(bc)
+
+    n2 = max(360, int(profile.matrix_bars * 0.40))
+    for _ in range(n2):
+        rad = float(rng.uniform(1.62, 2.72))
+        ang = float(rng.uniform(0.0, 2.0 * math.pi))
+        y_off = float(rng.uniform(-0.26, 0.26))
+        is_streak = rng.random() < 0.35
+        span = float(rng.uniform(0.14, 0.44)) if is_streak else float(rng.uniform(0.04, 0.16))
+        bar_h = float(rng.uniform(0.014, 0.032)) if is_streak else float(rng.uniform(0.026, 0.068))
+        angs = np.array([ang, ang + span * 0.5, ang + span], dtype=np.float32)
+        ca, sa = np.cos(angs), np.sin(angs)
+        p_top = np.column_stack((ca * rad, np.full(3, y_off + bar_h * 0.5, dtype=np.float32), sa * rad)).astype(np.float32) @ eq_tilt.T
+        p_bot = np.column_stack((ca * rad, np.full(3, y_off - bar_h * 0.5, dtype=np.float32), sa * rad)).astype(np.float32) @ eq_tilt.T
+        is_hot = rng.random() < 0.28
+        temp = clamp(0.92 if is_hot else float(rng.uniform(0.46, 0.80)), 0.34, 0.99)
+        alpha = 0.88 if is_hot else float(rng.uniform(0.48, 0.74))
+        c = make_rgba(jarvis_gold_gradient(np.full(3, temp, dtype=np.float32)), alpha)
+        bv, bc = _quad_strip_to_tris(p_top, p_bot, c, c)
+        tv2.append(bv)
+        tc2.append(bc)
+
+    # Iconic bright horizontal left-side data-ray sticking out of the equatorial rim
+    ray_top = np.array([[-3.38, 0.028, 0.0], [-2.10, 0.028, 0.0], [-1.55, 0.022, 0.0]], dtype=np.float32) @ eq_tilt.T
+    ray_bot = np.array([[-3.38, -0.028, 0.0], [-2.10, -0.028, 0.0], [-1.55, -0.022, 0.0]], dtype=np.float32) @ eq_tilt.T
+    ray_c = make_rgba(jarvis_gold_gradient(np.array([0.86, 0.98, 0.78], dtype=np.float32)), np.array([0.65, 0.96, 0.55], dtype=np.float32))
+    rv, rc = _quad_strip_to_tris(ray_top, ray_bot, ray_c, ray_c)
+    tv2.append(rv)
+    tc2.append(rc)
+
+    out_layers.append(
+        HoloLayer(
+            name="mid_data_matrix",
+            primitive=GL_TRIANGLES,
+            vertices=np.vstack(tv2),
+            colors=np.vstack(tc2),
+            speed_y=-0.24,
+            speed_x=0.02,
+            breath_factor=0.05,
+            shell_norm=0.72,
+            group="matrix",
+        )
+    )
+
+    # Layer 4: CHUNKY OUTER RADIAL BARCODE HASH-MARKS & FLOATING CODE-DASHES (`r = 2.16 .. 2.94`)
+    # Exact match to lab frames 00:19-00:23.5 & Animal Logic right rim!
+    tv3: List[np.ndarray] = []
+    tc3: List[np.ndarray] = []
+    n3 = max(460, int(profile.matrix_bars * 0.55))
+    for i in range(n3):
+        fam = i % 3
+        if fam == 0:
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-10.0, 10.0)), float(rng.uniform(-18.0, 18.0)), float(rng.uniform(-8.0, 8.0)))
+        elif fam == 1:
+            sign = 1.0 if (i % 6 < 3) else -1.0
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-16.0, 16.0)), sign * float(rng.uniform(26.0, 56.0)), float(rng.uniform(-12.0, 12.0)))
+        else:
+            rot = rot_matrix_xyz(float(rng.uniform(-22.0, 22.0)), float(rng.uniform(0.0, 360.0)), float(rng.uniform(-14.0, 14.0)))
+
+        r_in = float(rng.uniform(2.14, 2.66))
+        ang = float(rng.uniform(0.0, 2.0 * math.pi))
+        is_bright = rng.random() < 0.26
+        temp = clamp(0.92 if is_bright else float(rng.uniform(0.44, 0.78)), 0.30, 0.99)
+        alpha = 0.88 if is_bright else float(rng.uniform(0.46, 0.76))
+
+        if i % 2 == 0:
+            # Crisp radial outward-pointing barcode spike-tick
+            tick_len = float(rng.uniform(0.10, 0.30))
+            ang_w = float(rng.uniform(0.012, 0.032))
+            bv, bc = tapered_arc_ribbon_tris(r_in, r_in + tick_len, ang, ang + ang_w, 1, temp, clamp(temp - 0.16, 0.18, 0.84), alpha, alpha * 0.62, taper_ends=False)
+        else:
+            # Chunky tangential glowing code-block / arch brick (lab frames 00:19-00:22!)
+            block_h = float(rng.uniform(0.032, 0.088))
+            ang_w = float(rng.uniform(0.045, 0.16))
+            bv, bc = tapered_arc_ribbon_tris(r_in, r_in + block_h, ang, ang + ang_w, 2, temp, clamp(temp - 0.12, 0.20, 0.86), alpha, alpha * 0.76, taper_ends=False)
+        tv3.append(bv @ rot.T)
+        tc3.append(bc)
+
+    out_layers.append(
+        HoloLayer(
+            name="outer_data_matrix",
+            primitive=GL_TRIANGLES,
+            vertices=np.vstack(tv3),
+            colors=np.vstack(tc3),
+            speed_y=0.20,
+            speed_x=0.02,
+            breath_factor=0.055,
+            shell_norm=0.90,
+            group="matrix",
+        )
+    )
     return out_layers[0], out_layers[1], out_layers[2]
 
 
@@ -1374,21 +1520,21 @@ def _build_concentric_hairline_rings_and_sweeping_arcs(
     profile: QualityProfile, rng: np.random.Generator
 ) -> Tuple[List[HoloLayer], List[Tuple[float, np.ndarray, float]]]:
     """
-    Layers 5..10: Crisp multi-axis hairline golden circular rings, double-rail
-    curved arcs, and tapered light-filaments wrapping the sphere (frames 00:54, 00:58, 01:02).
+    Layers 5..10: Crisp luminous concentric ring walls framing the hollow gap
+    (`r = 1.48 .. 2.78`) with bold glowing double-arc spines.
     """
     layers: List[HoloLayer] = []
     orbit_rings: List[Tuple[float, np.ndarray, float]] = []
 
     group_specs = [
-        ("inner_orbital_rings", 0.78, 1.48, 0.40, 0.08, -0.06, 0.32),
-        ("mid_orbital_rings", 1.32, 2.12, -0.32, -0.09, 0.07, 0.58),
-        ("outer_orbital_rings", 1.92, 2.66, 0.24, 0.06, 0.08, 0.82),
+        ("inner_orbital_rings", 1.46, 1.88, 0.28, 0.02, -0.02, 0.48, 0.58, 0.86),
+        ("mid_orbital_rings", 1.96, 2.38, -0.22, -0.02, 0.02, 0.70, 0.48, 0.76),
+        ("outer_orbital_rings", 2.42, 2.80, 0.18, 0.02, 0.02, 0.90, 0.42, 0.70),
     ]
-    rings_per_group = max(8, profile.hairline_rings // 3)
-    segs = max(32, profile.ring_segments // 2)
+    rings_per_group = max(6, min(14, profile.hairline_rings // 4))
+    segs = max(40, profile.ring_segments // 2)
 
-    for g_name, r_lo, r_hi, sy, sx, sz, s_norm in group_specs:
+    for g_name, r_lo, r_hi, sy, sx, sz, s_norm, t_lo, t_hi in group_specs:
         tv: List[np.ndarray] = []
         tc: List[np.ndarray] = []
         lv: List[np.ndarray] = []
@@ -1397,61 +1543,36 @@ def _build_concentric_hairline_rings_and_sweeping_arcs(
         for k in range(rings_per_group):
             u = k / max(1, rings_per_group - 1)
             rad = lerp(r_lo, r_hi, u)
-            if k % 3 == 0:
-                rx = float(rng.uniform(-22.0, 22.0))
-                rz = float(rng.uniform(-18.0, 18.0))
+            fam = k % 3
+            if fam == 0:
+                rx, ry, rz = 90.0 + float(rng.uniform(-7.0, 7.0)), float(rng.uniform(-12.0, 12.0)), float(rng.uniform(-6.0, 6.0))
+            elif fam == 1:
+                rx, ry, rz = 16.0 + float(rng.uniform(-8.0, 8.0)), float(rng.uniform(0.0, 360.0)), -6.0 + float(rng.uniform(-8.0, 8.0))
             else:
-                rx = float(rng.uniform(-80.0, 80.0))
-                rz = float(rng.uniform(-72.0, 72.0))
-            ry = float(rng.uniform(0.0, 360.0))
+                sign = 1.0 if (k % 6 < 3) else -1.0
+                rx, ry, rz = 90.0 + float(rng.uniform(-12.0, 12.0)), sign * float(rng.uniform(32.0, 56.0)), float(rng.uniform(-10.0, 10.0))
+
             rot = rot_matrix_xyz(rx, ry, rz)
             orbit_rings.append((rad, rot, sy))
 
-            # Crisp continuous hairline circular track
-            full_v = arc_line_strip(rad, 0.0, 2.0 * math.pi, profile.ring_segments) @ rot.T
-            lv.append(full_v)
-            lc.append(
-                make_rgba(
-                    jarvis_gold_gradient(np.full(len(full_v), lerp(0.84, 0.44, u), dtype=np.float32)),
-                    lerp(0.32, 0.16, u),
-                )
-            )
-
-            # 2 to 3 bold bright double-rail sweeping arcs + narrow feathered glow spine
-            n_arcs = int(rng.integers(2, 4))
+            n_arcs = 3
             base_ang = float(rng.uniform(0.0, 2.0 * math.pi))
             for a_i in range(n_arcs):
-                span = float(rng.uniform(0.45, 1.55))
-                a0 = base_ang + a_i * (2.0 * math.pi / n_arcs) + float(rng.uniform(-0.15, 0.15))
+                span = float(rng.uniform(0.95, 1.80))
+                a0 = base_ang + a_i * (2.0 * math.pi / n_arcs) + float(rng.uniform(-0.12, 0.12))
                 a1 = a0 + span
-                temp = clamp(lerp(0.94, 0.50, u) + float(rng.uniform(-0.06, 0.10)), 0.34, 1.00)
-                alpha = lerp(0.24, 0.12, u) * float(rng.uniform(0.8, 1.25))
+                temp = clamp(lerp(t_hi, t_lo, u) + float(rng.uniform(-0.04, 0.08)), 0.34, 0.96)
+                alpha = lerp(0.42, 0.28, u)
 
-                rv, rc = feathered_arc_ribbon_tris(
-                    rad,
-                    float(rng.uniform(0.028, 0.072)),
-                    a0,
-                    a1,
-                    segs,
-                    temp,
-                    clamp(temp - 0.22, 0.18, 0.90),
-                    alpha,
-                    alpha_edge=0.008,
-                )
+                rv, rc = feathered_arc_ribbon_tris(rad, float(rng.uniform(0.032, 0.068)), a0, a1, segs, temp, clamp(temp - 0.24, 0.14, 0.80), alpha, 0.008)
                 tv.append(rv @ rot.T)
                 tc.append(rc)
 
-                # Razor-sharp glowing inner & outer rail lines
                 ev = arc_line_strip(rad, a0, a1, segs) @ rot.T
                 eu = np.linspace(0.0, 1.0, len(ev), dtype=np.float32)
-                e_env = np.clip(np.sin(eu * np.pi), 0.0, 1.0) ** 0.45
+                e_env = np.clip(np.sin(eu * np.pi), 0.0, 1.0) ** 0.30
                 lv.append(ev)
-                lc.append(
-                    make_rgba(
-                        jarvis_gold_gradient(np.full(len(ev), clamp(temp + 0.14, 0.4, 1.0), dtype=np.float32)),
-                        (0.56 + 0.24 * (1.0 - u)) * e_env,
-                    )
-                )
+                lc.append(make_rgba(jarvis_gold_gradient(np.full(len(ev), clamp(temp + 0.14, 0.42, 0.99), dtype=np.float32)), 0.80 * e_env))
 
         layers.append(
             HoloLayer(
@@ -1476,9 +1597,9 @@ def _build_concentric_hairline_rings_and_sweeping_arcs(
                 speed_y=sy,
                 speed_x=sx,
                 speed_z=sz,
-                line_width=1.25,
+                line_width=1.55,
                 glow_pass=True,
-                glow_width=2.8,
+                glow_width=3.2,
                 breath_factor=0.045,
                 shell_norm=s_norm,
                 group="rings",
@@ -1492,48 +1613,46 @@ def _build_asymmetric_outer_crest_and_barcode_rings(
     profile: QualityProfile, rng: np.random.Generator
 ) -> Tuple[HoloLayer, HoloLayer, HoloLayer]:
     """
-    Layers 11, 12 & 13:
-      - `asymmetric_outer_crests_solid` & `asymmetric_outer_crests_lines`:
-        The iconic asymmetric outer curved golden data-arc crests extending
-        slightly beyond the sphere at `r = 2.45 .. 3.08` (exact match to the
-        prominent top-left curved crest in frames 00:16 & 01:02!)
-      - `platter_barcode_blocks`: crisp segmented rectangular barcode rings
+    Layers 11, 12 & 13: THE ICONIC BOLD TOP SEGMENTED BLOCK-ARCH GANTRY &
+    LUMINOUS OUTER C-CRESCENTS observed in lab frames 00:18.5-00:22.0 & 01:02.0!
     """
     ctv: List[np.ndarray] = []
     ctc: List[np.ndarray] = []
     clv: List[np.ndarray] = []
     clc: List[np.ndarray] = []
 
-    for i in range(profile.crest_arcs):
-        u = i / max(1, profile.crest_arcs - 1)
-        rad = lerp(2.38, 3.08, u)
-        # Cluster prominent crests into bold overlapping outer shell bands
-        rx = float(rng.uniform(-70.0, 70.0))
-        ry = float(rng.uniform(0.0, 360.0))
-        rz = float(rng.uniform(-55.0, 55.0))
+    hero_crests = [
+        # (rad, half_w, rx, ry, rz, a0, span, temp, alpha)
+        # Signature TOP & LEFT bold fiery-orange C-crescents & segmented block-arch (lab frames 00:19-00:22!)
+        (2.48, 0.165, 90.0, 4.0, 0.0, 1.55, 3.35, 0.74, 0.68),
+        (2.72, 0.135, 90.0, -5.0, 0.0, 1.95, 2.75, 0.68, 0.62),
+        (2.90, 0.100, 90.0, 7.0, 0.0, 2.20, 2.05, 0.80, 0.56),
+        (2.58, 0.145, 90.0, -8.0, 0.0, -0.95, 2.30, 0.68, 0.58),
+        # Equatorial sweeping platter crests
+        (2.54, 0.145, 16.0, 0.0, -7.0, 1.75, 2.95, 0.76, 0.62),
+        (2.78, 0.115, 18.0, 22.0, -5.0, -0.80, 2.40, 0.68, 0.54),
+        # 3D canted depth crests
+        (2.60, 0.135, 86.0, 42.0, -6.0, 1.55, 2.65, 0.66, 0.52),
+        (2.66, 0.125, 94.0, -44.0, 8.0, -1.10, 2.35, 0.62, 0.50),
+    ]
+    for rad, half_w, rx, ry, rz, a0, span, temp, alpha in hero_crests:
         rot = rot_matrix_xyz(rx, ry, rz)
-
-        a0 = float(rng.uniform(0.0, 2.0 * math.pi))
-        span = float(rng.uniform(0.85, 2.15))
         a1 = a0 + span
-        temp = clamp(lerp(0.86, 0.54, u) + float(rng.uniform(-0.06, 0.08)), 0.36, 0.98)
-
-        # Twin parallel curved outer crest rails with radial tick-ladder between them!
-        r_in = rad - 0.055
-        r_out = rad + 0.055
-        rv, rc = feathered_arc_ribbon_tris(rad, 0.055, a0, a1, 36, temp, temp - 0.20, 0.22, 0.008)
+        rv, rc = feathered_arc_ribbon_tris(rad, half_w, a0, a1, 44, temp, clamp(temp - 0.24, 0.14, 0.78), alpha, 0.008)
         ctv.append(rv @ rot.T)
         ctc.append(rc)
 
+        r_in = rad - half_w * 0.80
+        r_out = rad + half_w * 0.80
         for r_rail in (r_in, r_out):
-            ev = arc_line_strip(r_rail, a0, a1, 36) @ rot.T
+            ev = arc_line_strip(r_rail, a0, a1, 44) @ rot.T
             eu = np.linspace(0.0, 1.0, len(ev), dtype=np.float32)
-            env = np.clip(np.sin(eu * np.pi), 0.0, 1.0) ** 0.5
+            env = np.clip(np.sin(eu * np.pi), 0.0, 1.0) ** 0.35
             clv.append(ev)
-            clc.append(make_rgba(jarvis_gold_gradient(np.full(len(ev), clamp(temp + 0.14, 0.4, 1.0), dtype=np.float32)), 0.62 * env))
+            clc.append(make_rgba(jarvis_gold_gradient(np.full(len(ev), clamp(temp + 0.16, 0.44, 0.99), dtype=np.float32)), 0.94 * env))
 
-        # Fine radial tick rungs bridging the twin crest rails
-        n_rungs = max(12, int(span * 22 * profile.density))
+        # Thick chunky rectangular gantry blocks + radial ladder rungs (lab frames 00:19-00:22!)
+        n_rungs = max(20, int(span * 30 * profile.density))
         angs = np.linspace(a0 + 0.05, a1 - 0.05, n_rungs, dtype=np.float32)
         rung_v = np.empty((n_rungs * 2, 3), dtype=np.float32)
         rung_v[0::2, 0] = np.cos(angs) * r_in
@@ -1543,29 +1662,45 @@ def _build_asymmetric_outer_crest_and_barcode_rings(
         rung_v[1::2, 1] = 0.0
         rung_v[1::2, 2] = np.sin(angs) * r_out
         clv.append(rung_v @ rot.T)
-        clc.append(make_rgba(jarvis_gold_gradient(np.full(len(rung_v), temp, dtype=np.float32)), 0.42))
+        clc.append(make_rgba(jarvis_gold_gradient(np.full(len(rung_v), clamp(temp + 0.14, 0.40, 0.98), dtype=np.float32)), 0.78))
 
-    # Crisp segmented barcode platter blocks (`r = 1.05 .. 2.74`)
+        # Chunky glowing segmented brick-cells inside the gantry arch
+        step_a = span / max(12, n_rungs // 2)
+        for bi in range(max(10, n_rungs // 2)):
+            if rng.random() < 0.35:
+                continue
+            ba0 = a0 + bi * step_a + step_a * 0.12
+            ba1 = ba0 + step_a * float(rng.uniform(0.38, 0.74))
+            bv, bc = tapered_arc_ribbon_tris(r_in + 0.015, r_out - 0.015, ba0, ba1, 1, clamp(temp + 0.14, 0.45, 0.98), temp, 0.62, 0.46, taper_ends=False)
+            ctv.append(bv @ rot.T)
+            ctc.append(bc)
+
+    # Crisp segmented barcode platter blocks on the main & outer concentric ring-walls
     btv: List[np.ndarray] = []
     btc: List[np.ndarray] = []
-    for r_idx in range(profile.barcode_rings):
-        u = r_idx / max(1, profile.barcode_rings - 1)
-        rad = lerp(1.05, 2.74, u)
-        rx = float(rng.uniform(-22.0, 22.0)) if r_idx % 3 == 0 else float(rng.uniform(-76.0, 76.0))
-        rz = float(rng.uniform(-18.0, 18.0)) if r_idx % 3 == 0 else float(rng.uniform(-66.0, 66.0))
-        rot = rot_matrix_xyz(rx, float(rng.uniform(0.0, 360.0)), rz)
+    for r_idx in range(max(10, profile.barcode_rings // 2)):
+        u = r_idx / max(1, (profile.barcode_rings // 2) - 1)
+        rad = lerp(1.50, 2.70, u)
+        fam = r_idx % 3
+        if fam == 0:
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-6.0, 6.0)), float(rng.uniform(-10.0, 10.0)), float(rng.uniform(-5.0, 5.0)))
+        elif fam == 1:
+            rot = rot_matrix_xyz(16.0 + float(rng.uniform(-6.0, 6.0)), float(rng.uniform(0.0, 360.0)), -6.0 + float(rng.uniform(-6.0, 6.0)))
+        else:
+            sign = 1.0 if (r_idx % 2 == 0) else -1.0
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-10.0, 10.0)), sign * float(rng.uniform(30.0, 52.0)), float(rng.uniform(-8.0, 8.0)))
 
-        n_ticks = int(lerp(56, 144, u) * profile.density)
+        n_ticks = int(lerp(52, 120, u) * profile.density)
         step = (2.0 * math.pi) / max(18, n_ticks)
         for t_i in range(n_ticks):
-            if math.sin(t_i * 0.34 + r_idx * 1.8) < -0.20 and rng.random() < 0.76:
+            if math.sin(t_i * 0.30 + r_idx * 1.7) < 0.0 and rng.random() < 0.76:
                 continue
-            a0 = t_i * step + step * 0.10
-            a1 = a0 + step * float(rng.uniform(0.30, 0.74))
-            tick_w = float(rng.uniform(0.026, 0.088))
-            temp = clamp(lerp(0.92, 0.52, u) + float(rng.uniform(-0.08, 0.14)), 0.34, 1.00)
-            alpha = lerp(0.48, 0.30, u) * float(rng.uniform(0.65, 1.30))
-            bv, bc = tapered_arc_ribbon_tris(rad - tick_w * 0.5, rad + tick_w * 0.5, a0, a1, 2, temp, temp - 0.10, alpha, alpha * 0.65, taper_ends=False)
+            a0 = t_i * step + step * 0.14
+            a1 = a0 + step * float(rng.uniform(0.32, 0.74))
+            tick_w = float(rng.uniform(0.038, 0.098))
+            temp = clamp(lerp(0.84, 0.52, u) + float(rng.uniform(-0.06, 0.14)), 0.34, 0.98)
+            alpha = lerp(0.66, 0.50, u) * float(rng.uniform(0.78, 1.25))
+            bv, bc = tapered_arc_ribbon_tris(rad - tick_w * 0.5, rad + tick_w * 0.5, a0, a1, 2, temp, clamp(temp - 0.12, 0.20, 0.88), alpha, alpha * 0.70, taper_ends=False)
             btv.append(bv @ rot.T)
             btc.append(bc)
 
@@ -1575,9 +1710,9 @@ def _build_asymmetric_outer_crest_and_barcode_rings(
             primitive=GL_TRIANGLES,
             vertices=np.vstack(ctv),
             colors=np.vstack(ctc),
-            speed_y=-0.26,
-            speed_x=0.05,
-            breath_factor=0.06,
+            speed_y=-0.18,
+            speed_x=0.02,
+            breath_factor=0.055,
             shell_norm=0.92,
             group="crest",
         ),
@@ -1586,12 +1721,12 @@ def _build_asymmetric_outer_crest_and_barcode_rings(
             primitive=GL_LINES,
             vertices=np.vstack(clv),
             colors=np.vstack(clc),
-            speed_y=-0.26,
-            speed_x=0.05,
-            line_width=1.35,
+            speed_y=-0.18,
+            speed_x=0.02,
+            line_width=1.85,
             glow_pass=True,
-            glow_width=3.0,
-            breath_factor=0.06,
+            glow_width=3.8,
+            breath_factor=0.055,
             shell_norm=0.92,
             group="crest",
         ),
@@ -1600,10 +1735,10 @@ def _build_asymmetric_outer_crest_and_barcode_rings(
             primitive=GL_TRIANGLES,
             vertices=np.vstack(btv),
             colors=np.vstack(btc),
-            speed_y=0.36,
-            speed_z=-0.07,
-            breath_factor=0.055,
-            shell_norm=0.66,
+            speed_y=0.26,
+            speed_z=-0.02,
+            breath_factor=0.05,
+            shell_norm=0.68,
             group="rings",
         ),
     )
@@ -1612,65 +1747,67 @@ def _build_asymmetric_outer_crest_and_barcode_rings(
 def _build_orbital_light_streaks_and_sparks(
     profile: QualityProfile, rng: np.random.Generator
 ) -> Tuple[HoloLayer, HoloLayer]:
-    """Layers 14 & 15: Crisp fiery-orange orbital comet-streaks & volumetric micro-spark dust."""
+    """
+    Layers 14 & 15: Crisp radial lightning-ticks & bright tangential streaks +
+    sharp ring-node intersection sparks (ZERO foggy dust cloud!).
+    """
     lv: List[np.ndarray] = []
     lc: List[np.ndarray] = []
 
-    for _ in range(profile.streak_count):
-        rad = float(rng.uniform(0.68, 2.98))
-        rot = rot_matrix_xyz(
-            float(rng.uniform(-82.0, 82.0)),
-            float(rng.uniform(0.0, 360.0)),
-            float(rng.uniform(-82.0, 82.0)),
-        )
-        a0 = float(rng.uniform(0.0, 2.0 * math.pi))
-        span = float(rng.uniform(0.14, 0.52))
-        sv = arc_line_strip(rad, a0, a0 + span, 6) @ rot.T
-        u = np.linspace(0.0, 1.0, len(sv), dtype=np.float32)
-        temp = np.clip(0.42 + 0.56 * (u ** 1.3), 0.34, 1.0)
-        alpha = np.clip(0.06 + 0.62 * (u ** 1.55), 0.05, 0.76)
-        lv.append(sv)
-        lc.append(make_rgba(jarvis_gold_gradient(temp), alpha))
+    for i in range(profile.streak_count):
+        if i % 2 == 0:
+            rad = float(rng.choice([1.62, 1.92, 2.26, 2.58, 2.80])) + float(rng.uniform(-0.06, 0.06))
+            ang = float(rng.uniform(0.0, 2.0 * math.pi))
+            tick_len = float(rng.uniform(0.12, 0.34))
+            rot = rot_matrix_xyz(90.0 + float(rng.uniform(-18.0, 18.0)), float(rng.uniform(-34.0, 34.0)), float(rng.uniform(-12.0, 12.0)))
+            p0 = np.array([math.cos(ang) * rad, 0.0, math.sin(ang) * rad], dtype=np.float32) @ rot.T
+            p1 = np.array([math.cos(ang) * (rad + tick_len), 0.0, math.sin(ang) * (rad + tick_len)], dtype=np.float32) @ rot.T
+            lv.append(np.vstack((p0, p1)))
+            lc.append(make_rgba(jarvis_gold_gradient(np.array([0.96, 0.52], dtype=np.float32)), np.array([0.90, 0.30], dtype=np.float32)))
+        else:
+            rad = float(rng.choice([1.60, 1.88, 2.22, 2.52]))
+            rot = rot_matrix_xyz(16.0 + float(rng.uniform(-10.0, 10.0)), float(rng.uniform(0.0, 360.0)), float(rng.uniform(-10.0, 10.0)))
+            a0 = float(rng.uniform(0.0, 2.0 * math.pi))
+            sv = arc_line_strip(rad, a0, a0 + float(rng.uniform(0.16, 0.48)), 5) @ rot.T
+            u = np.linspace(0.0, 1.0, len(sv), dtype=np.float32)
+            lv.append(sv)
+            lc.append(make_rgba(jarvis_gold_gradient(0.50 + 0.48 * u), 0.18 + 0.74 * (u ** 1.25)))
 
     streaks = HoloLayer(
         name="orbital_light_streaks",
         primitive=GL_LINES,
         vertices=np.vstack(lv),
         colors=np.vstack(lc),
-        speed_y=0.56,
-        speed_x=0.11,
-        line_width=1.40,
+        speed_y=0.34,
+        speed_x=0.03,
+        line_width=1.60,
         glow_pass=True,
-        glow_width=3.0,
-        breath_factor=0.055,
-        shell_norm=0.74,
+        glow_width=3.2,
+        breath_factor=0.05,
+        shell_norm=0.78,
         group="crest",
     )
 
-    n = profile.spark_points
+    n = max(1400, profile.spark_points // 4)
+    shell_choices = np.array([0.46, 1.64, 1.92, 2.28, 2.64, 2.96], dtype=np.float32)
+    probs = np.array([0.08, 0.18, 0.20, 0.24, 0.18, 0.12], dtype=np.float32)
+    rad = rng.choice(shell_choices, size=n, p=probs) + rng.normal(0.0, 0.04, size=n).astype(np.float32)
     phi = np.arccos(rng.uniform(-1.0, 1.0, n).astype(np.float32))
     theta = rng.uniform(0.0, 2.0 * np.pi, n).astype(np.float32)
-    rad = 0.28 + (rng.random(n).astype(np.float32) ** 0.74) * 2.84
-    sp_v = np.column_stack(
-        (
-            rad * np.sin(phi) * np.cos(theta),
-            rad * np.cos(phi),
-            rad * np.sin(phi) * np.sin(theta),
-        )
-    ).astype(np.float32)
-    t_norm = np.clip(1.0 - (rad - 0.28) / 2.86, 0.22, 0.99)
-    sp_c = make_rgba(jarvis_gold_gradient(t_norm), 0.16 + 0.54 * (t_norm ** 1.25))
+    sp_v = np.column_stack((rad * np.sin(phi) * np.cos(theta), rad * np.cos(phi), rad * np.sin(phi) * np.sin(theta))).astype(np.float32)
+    t_norm = np.clip(0.94 - (rad - 0.35) / 3.40, 0.36, 0.99)
+    sp_c = make_rgba(jarvis_gold_gradient(t_norm), 0.38 + 0.56 * (t_norm ** 1.15))
 
     sparks = HoloLayer(
         name="solar_micro_sparks",
         primitive=GL_POINTS,
         vertices=sp_v,
         colors=sp_c,
-        speed_y=-0.20,
-        speed_x=0.05,
-        point_size=1.50,
-        breath_factor=0.05,
-        shell_norm=0.65,
+        speed_y=-0.16,
+        speed_x=0.02,
+        point_size=2.0,
+        breath_factor=0.045,
+        shell_norm=0.72,
         group="matrix",
     )
     return streaks, sparks
@@ -1695,7 +1832,6 @@ def build_movie_jarvis_hologram(profile: QualityProfile, seed: int = 2015) -> Ja
     streaks, sparks = _build_orbital_light_streaks_and_sparks(profile, rng)
     layers.extend([streaks, sparks])
 
-    # Crisp horizontal golden light-streak glints seated right on the orbiting rings
     g_n = profile.glint_nodes
     g_pos = np.zeros((g_n, 3), dtype=np.float32)
     for i in range(g_n):
@@ -1703,7 +1839,7 @@ def build_movie_jarvis_hologram(profile: QualityProfile, seed: int = 2015) -> Ja
         ang = float(rng.uniform(0.0, 2.0 * math.pi))
         pt = np.array([math.cos(ang) * rad, 0.0, math.sin(ang) * rad], dtype=np.float32) @ rot.T
         g_pos[i] = pt
-    g_sizes = rng.uniform(0.14, 0.34, g_n).astype(np.float32)
+    g_sizes = rng.uniform(0.16, 0.38, g_n).astype(np.float32)
     g_phases = rng.uniform(0.0, 2.0 * math.pi, g_n).astype(np.float32)
 
     return JarvisMovieHologram(
@@ -1745,6 +1881,7 @@ class OrbitalDataPulseSystem:
         self.cols = np.zeros((self.count * self.SEGMENTS * 2, 4), dtype=np.float32)
 
     def update(self, dt: float, phys: BehaviorPhysics, voice_energy: float) -> None:
+        self._last_phys = phys
         tone = np.array([phys.tone_r, phys.tone_g, phys.tone_b], dtype=np.float32)
         head_rgb = np.clip(GOLD_PALETTE["white_gold"] * tone, 0.0, 1.0)
         tail_rgb = np.clip(GOLD_PALETTE["stark_orange"] * tone, 0.0, 1.0)
@@ -1789,71 +1926,127 @@ class OrbitalDataPulseSystem:
 
 
 class CoreSurgeFilamentSystem:
-    STEPS = 4
+    """
+    Live Radial Lightning Strikes & High-Voltage Energy Spoke-Beams!
+    Directly matched to the Animal Logic *Age of Ultron* J.A.R.V.I.S. close-up:
+    crisp straight/slightly-crackling golden-orange radial lightning bolts & twin
+    parallel laser-spokes firing from the hollow center iris ring (`r = 0.28`)
+    outward through the concentric ring walls to the outer perimeter (`r = 2.86`),
+    with ZERO organic neurons!
+    """
 
-    def __init__(self, count: int, seed: int = 808) -> None:
-        self.count = max(8, int(count))
-        self.rng = np.random.default_rng(seed)
-        self.paths = np.zeros((self.count, self.STEPS + 1, 3), dtype=np.float32)
-        self.life = self.rng.uniform(0.0, 1.0, size=self.count).astype(np.float32)
-        self.speed = self.rng.uniform(0.85, 2.2, size=self.count).astype(np.float32)
-        for i in range(self.count):
-            self._respawn(i)
-        self.verts = np.zeros((self.count * self.STEPS * 2, 3), dtype=np.float32)
-        self.cols = np.zeros((self.count * self.STEPS * 2, 4), dtype=np.float32)
+    def __init__(self, count: int = 28) -> None:
+        self.max_surges = count
+        self._last_phys: Optional[BehaviorPhysics] = None
+        self.rng = np.random.default_rng(7788)
+        self.active: List[Dict[str, Any]] = []
+        for _ in range(max(6, count // 2)):
+            self._spawn(initial=True)
 
-    def _respawn(self, i: int) -> None:
-        phi = math.acos(float(self.rng.uniform(-1.0, 1.0)))
+    def _spawn(self, initial: bool = False) -> None:
+        # Pick a clean 3D radial direction (biased toward the visible spherical shell)
         theta = float(self.rng.uniform(0.0, 2.0 * math.pi))
+        phi = math.acos(float(self.rng.uniform(-0.88, 0.88)))
         d = np.array([math.sin(phi) * math.cos(theta), math.cos(phi), math.sin(phi) * math.sin(theta)], dtype=np.float32)
-        ref = np.array([0.0, 1.0, 0.0], dtype=np.float32) if abs(float(d[1])) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
-        t1 = np.cross(ref, d)
-        t1 /= max(1e-6, float(np.linalg.norm(t1)))
-        t2 = np.cross(d, t1)
+        d /= max(1e-6, float(np.linalg.norm(d)))
 
-        r_vals = np.linspace(0.24, float(self.rng.uniform(1.85, 2.75)), self.STEPS + 1, dtype=np.float32)
-        jog1 = float(self.rng.uniform(-0.18, 0.18))
-        jog2 = float(self.rng.uniform(-0.18, 0.18))
-        for s in range(self.STEPS + 1):
-            w = 1.0 if s in (2, 3) else 0.0
-            self.paths[i, s] = d * r_vals[s] + (t1 * jog1 + t2 * jog2) * w
+        # Build an orthonormal perpendicular basis for sharp micro-lightning crackle offsets
+        up = np.array([0.0, 1.0, 0.0], dtype=np.float32) if abs(d[1]) < 0.9 else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        u = np.cross(d, up)
+        u /= max(1e-6, float(np.linalg.norm(u)))
+        v = np.cross(d, u)
+
+        r0 = float(self.rng.uniform(0.24, 0.42))
+        r1 = float(self.rng.uniform(2.25, 2.92))
+        n_segs = int(self.rng.integers(10, 16))
+        radii = np.linspace(r0, r1, n_segs, dtype=np.float32)
+
+        # Crisp lightning strike: straight radial spine with sharp electric micro-jags!
+        is_lightning = self.rng.random() < 0.65
+        jag_amp = float(self.rng.uniform(0.035, 0.085)) if is_lightning else 0.008
+        pts = np.empty((n_segs, 3), dtype=np.float32)
+        for k, rad in enumerate(radii):
+            env = math.sin((k / max(1, n_segs - 1)) * math.pi)
+            off_u = float(self.rng.uniform(-jag_amp, jag_amp)) * env
+            off_v = float(self.rng.uniform(-jag_amp, jag_amp)) * env
+            pts[k] = d * rad + u * off_u + v * off_v
+
+        # Optional crisp short twin-rail or lightning fork off the main bolt
+        fork_pts = None
+        if is_lightning and self.rng.random() < 0.45:
+            k_fork = int(self.rng.integers(n_segs // 3, (2 * n_segs) // 3))
+            f_len = int(self.rng.integers(4, 7))
+            f_dir = d * 0.88 + u * float(self.rng.uniform(-0.38, 0.38)) + v * float(self.rng.uniform(-0.38, 0.38))
+            f_dir /= max(1e-6, float(np.linalg.norm(f_dir)))
+            fork_pts = np.empty((f_len, 3), dtype=np.float32)
+            base_p = pts[k_fork]
+            for fk in range(f_len):
+                step_d = fk * float(self.rng.uniform(0.14, 0.22))
+                fork_pts[fk] = base_p + f_dir * step_d + u * float(self.rng.uniform(-0.04, 0.04))
+
+        life = float(self.rng.uniform(0.32, 0.85))
+        self.active.append({
+            "pts": pts,
+            "fork": fork_pts,
+            "age": float(self.rng.uniform(0.0, life)) if initial else 0.0,
+            "life": life,
+            "temp": float(self.rng.uniform(0.84, 1.00)),
+        })
 
     def update(self, dt: float, phys: BehaviorPhysics, voice_energy: float) -> None:
-        tone = np.array([phys.tone_r, phys.tone_g, phys.tone_b], dtype=np.float32)
-        c_hi = np.clip(GOLD_PALETTE["white_gold"] * tone, 0.0, 1.0)
-        c_lo = np.clip(GOLD_PALETTE["stark_orange"] * tone, 0.0, 1.0)
-        rate = (0.55 + 1.45 * phys.surge_rate) * (1.0 + 0.6 * voice_energy)
+        keep: List[Dict[str, Any]] = []
+        for s in self.active:
+            s["age"] += dt
+            if s["age"] < s["life"]:
+                keep.append(s)
+        self.active = keep
 
-        self.life += self.speed * dt * rate
-        for i in range(self.count):
-            if self.life[i] >= 1.0:
-                self.life[i] %= 1.0
-                self._respawn(i)
+        spawn_prob = clamp((0.38 + phys.surge_rate * 0.45 + voice_energy * 0.65) * dt * 24.0, 0.0, 1.0)
+        while len(self.active) < self.max_surges and (len(self.active) < 6 or self.rng.random() < spawn_prob):
+            self._spawn(initial=False)
+            if len(self.active) >= 10:
+                break
 
-        seg_v = np.empty((self.count, self.STEPS, 2, 3), dtype=np.float32)
-        seg_v[:, :, 0, :] = self.paths[:, :-1, :]
-        seg_v[:, :, 1, :] = self.paths[:, 1:, :]
-        self.verts = seg_v.reshape(-1, 3)
-
-        seg_pos = (np.arange(self.STEPS, dtype=np.float32) + 0.5) / float(self.STEPS)
-        dist = np.abs(self.life[:, np.newaxis] - seg_pos[np.newaxis, :])
-        pulse = np.exp(-(dist * dist) * 18.0) * np.sin(np.clip(self.life[:, np.newaxis], 0.0, 1.0) * math.pi)
-        alpha = np.clip(pulse * (0.28 + 0.62 * phys.surge_rate + 0.28 * voice_energy), 0.0, 0.92)
-
-        seg_c = np.empty((self.count, self.STEPS, 2, 4), dtype=np.float32)
-        w = np.clip(pulse[:, :, np.newaxis], 0.0, 1.0)
-        rgb = c_lo[np.newaxis, np.newaxis, :] * (1.0 - w) + c_hi[np.newaxis, np.newaxis, :] * w
-        seg_c[:, :, 0, :3] = rgb
-        seg_c[:, :, 1, :3] = rgb
-        seg_c[:, :, 0, 3] = alpha
-        seg_c[:, :, 1, 3] = alpha * 0.72
-        self.cols = seg_c.reshape(-1, 4)
-
-    def draw(self) -> None:
-        glVertexPointer(3, GL_FLOAT, 0, self.verts)
-        glColorPointer(4, GL_FLOAT, 0, self.cols)
-        glLineWidth(1.9)
-        glDrawArrays(GL_LINES, 0, len(self.verts))
+    def draw(self, phys: Optional[BehaviorPhysics] = None, bloom_boost: float = 1.0) -> None:
+        if not self.active:
+            return
+        p = phys or self._last_phys
+        tr, tg, tb = (p.tone_r, p.tone_g, p.tone_b) if p is not None else (1.0, 0.94, 0.85)
+        glDisableClientState(GL_VERTEX_ARRAY)
+        glDisableClientState(GL_COLOR_ARRAY)
+        glLineWidth(1.85)
+        for s in self.active:
+            u_age = s["age"] / max(1e-4, s["life"])
+            fade = math.sin(clamp(u_age, 0.0, 1.0) * math.pi) ** 0.55
+            alpha = clamp(0.88 * fade * bloom_boost, 0.0, 0.98)
+            pts = s["pts"]
+            # Hot incandescent white-gold lightning core
+            glBegin(GL_LINE_STRIP)
+            for k in range(len(pts)):
+                u = k / max(1, len(pts) - 1)
+                glColor4f(
+                    clamp(1.0 * tr, 0.0, 1.0),
+                    clamp(lerp(0.95, 0.62, u) * tg, 0.0, 1.0),
+                    clamp(lerp(0.68, 0.14, u) * tb, 0.0, 1.0),
+                    alpha * (1.0 - 0.25 * u),
+                )
+                glVertex3f(float(pts[k, 0]), float(pts[k, 1]), float(pts[k, 2]))
+            glEnd()
+            if s["fork"] is not None:
+                fpts = s["fork"]
+                glBegin(GL_LINE_STRIP)
+                for k in range(len(fpts)):
+                    u = k / max(1, len(fpts) - 1)
+                    glColor4f(
+                        clamp(1.0 * tr, 0.0, 1.0),
+                        clamp(lerp(0.86, 0.48, u) * tg, 0.0, 1.0),
+                        clamp(lerp(0.45, 0.06, u) * tb, 0.0, 1.0),
+                        alpha * 0.72 * (1.0 - 0.35 * u),
+                    )
+                    glVertex3f(float(fpts[k, 0]), float(fpts[k, 1]), float(fpts[k, 2]))
+                glEnd()
+        glEnableClientState(GL_VERTEX_ARRAY)
+        glEnableClientState(GL_COLOR_ARRAY)
 
 
 def draw_live_energy_ripples(t: float, voice_energy: float, phys: BehaviorPhysics) -> None:
@@ -1986,40 +2179,734 @@ def draw_optical_scan_ring(t: float, phys: BehaviorPhysics) -> None:
 
 
 # ============================================================================
-# 7. DUAL-CHANNEL LIVE STATE HUB (JSON FILE + LOCAL UDP SOCKET)
+# 7. 598-EVENT PREDEFINED CATALOG + DUAL-CHANNEL LIVE STATE HUB (JSON + UDP)
 # ============================================================================
 
 
+SHOWCASE_EVENT_IDS = [
+    "stt_listening",
+    "tts_speaking",
+    "light_on",
+    "light_off",
+    "main_door_locked",
+    "weather_thunderstorm",
+    "ai_deep_reasoning",
+    "media_bass_drop",
+    "sensor_smoke_sensor_smoke",
+    "dev_build_success",
+    "dev_build_failed",
+    "scene_stark_showcase",
+]
+
+
+class PredefinedEventCatalog:
+    """
+    Loads `jarvis_events_catalog.json` (598+ predefined real-world conditions &
+    reactions across STT, TTS, AI, Lighting, Security, Climate, Power, System,
+    Network, Media, Notifications, Weather, Sensors, Developer, Scenes & UI).
+    Provides O(1) lookup by event ID and by any changed JSON key/value pair!
+    """
+
+    def __init__(self, catalog_path: str = CATALOG_FILE) -> None:
+        self.catalog_path = catalog_path
+        self.events: List[Dict[str, Any]] = []
+        self.by_id: Dict[str, Dict[str, Any]] = {}
+        self.by_kv: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._load()
+
+    def _resolve_path(self) -> Optional[str]:
+        candidates = [
+            self.catalog_path,
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), self.catalog_path),
+        ]
+        for p in candidates:
+            if os.path.exists(p):
+                return p
+        return None
+
+    def _load(self) -> None:
+        p = self._resolve_path()
+        if p is None:
+            return
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            raw = data.get("events", [])
+            if isinstance(raw, list):
+                for item in raw:
+                    if not isinstance(item, dict) or "id" not in item:
+                        continue
+                    eid = str(item["id"]).lower()
+                    self.events.append(item)
+                    self.by_id[eid] = item
+                    cond = item.get("condition", {})
+                    if isinstance(cond, dict):
+                        for ck, cv in cond.items():
+                            self.by_kv[(str(ck).lower(), str(cv).lower())] = item
+        except Exception as exc:
+            print(f"[J.A.R.V.I.S. Catalog] Warning: failed to load {p}: {exc}")
+
+    def match_event(self, payload: Dict[str, Any], changed_keys: Optional[List[str]] = None) -> Optional[Dict[str, Any]]:
+        # 1. Explicit event ID match
+        ev_name = payload.get("event")
+        if isinstance(ev_name, str) and ev_name.lower() in self.by_id:
+            return self.by_id[ev_name.lower()]
+
+        # 2. Priority match on keys that JUST CHANGED in jarvis_state.json (e.g. light: off -> on!)
+        if changed_keys:
+            for ck in changed_keys:
+                val = payload.get(ck)
+                if val is None:
+                    continue
+                hit = self.by_kv.get((str(ck).lower(), str(val).lower()))
+                if hit is not None:
+                    return hit
+
+        # 3. Fallback scan across all condition keys in payload
+        for ck, val in payload.items():
+            if val is None or isinstance(val, (dict, list)):
+                continue
+            hit = self.by_kv.get((str(ck).lower(), str(val).lower()))
+            if hit is not None:
+                return hit
+        return None
+
+
+def _catalog_entry_to_signature(entry: Dict[str, Any]) -> Tuple[JarvisStateSignature, str, Optional[float]]:
+    intensity_map = {"calm": 0, "low": 1, "active": 2, "high": 3, "peak": 4, "surge": 5}
+    raw_mode = str(entry.get("trigger_mode", "idle")).lower()
+    mode = raw_mode if raw_mode in COGNITIVE_MODES else "processing"
+    cat = str(entry.get("category", "core")).lower()
+    domain = cat if cat in SUBSYSTEM_DOMAINS else "core"
+    pat = str(entry.get("pattern", "stark_sphere")).lower()
+    if pat not in CHOREOGRAPHY_PATTERNS:
+        pat = "stark_sphere"
+    inten_raw = entry.get("intensity", 3)
+    if isinstance(inten_raw, str):
+        inten = intensity_map.get(inten_raw.lower(), 3)
+    else:
+        inten = int(clamp(float(inten_raw), 0.0, float(INTENSITY_LEVELS - 1)))
+    tone = str(entry.get("tone", "stark_orange")).lower()
+    if tone not in TONE_NAMES:
+        tone = "stark_orange"
+    sig = JarvisStateSignature(
+        mode=mode,
+        domain=domain,
+        pattern=pat,
+        intensity=inten,
+        tone=tone,
+        raw_event=str(entry.get("id", mode)),
+    )
+    desc = str(entry.get("description") or entry.get("id", "")).upper()
+    label = f"[{cat.upper()}] {entry.get('id', '').upper()} — {desc}"
+    va = entry.get("voice_amp")
+    audio = float(va) if isinstance(va, (int, float)) and va > 0.0 else None
+    return sig, label, audio
+
+
+@dataclass
+class SystemTelemetrySample:
+    cpu_pct: float = 0.0
+    ram_pct: float = 0.0
+    disk_pct: float = 0.0
+    disk_read_mbs: float = 0.0
+    disk_write_mbs: float = 0.0
+    net_down_mbps: float = 0.0
+    net_up_mbps: float = 0.0
+    battery_pct: float = 100.0
+    battery_plugged: bool = True
+    temp_c: float = 0.0
+    proc_count: int = 0
+    proc_delta: int = 0
+
+
+class LiveTelemetrySampler:
+    """Samples live PC CPU, RAM, Disk I/O, Disk usage, Network I/O, Battery, Temp & Processes via psutil."""
+
+    def __init__(self) -> None:
+        self._last_ts: float = time.monotonic()
+        self._last_disk_r: int = 0
+        self._last_disk_w: int = 0
+        self._last_net_rx: int = 0
+        self._last_net_tx: int = 0
+        self._last_procs: int = 0
+        self._initialized: bool = False
+        self._last_disk_usage_ts: float = 0.0
+        self._cached_disk_pct: float = 0.0
+
+    def sample(self) -> SystemTelemetrySample:
+        now = time.monotonic()
+        dt = max(0.1, now - self._last_ts)
+        self._last_ts = now
+        s = SystemTelemetrySample()
+
+        try:
+            s.cpu_pct = clamp(float(psutil.cpu_percent(interval=None)), 0.0, 100.0)
+        except Exception:
+            pass
+
+        try:
+            vm = psutil.virtual_memory()
+            s.ram_pct = clamp(float(getattr(vm, "percent", 0.0)), 0.0, 100.0)
+        except Exception:
+            pass
+
+        # Disk space check every 10 seconds to keep overhead near zero
+        if now - self._last_disk_usage_ts >= 10.0 or not self._initialized:
+            self._last_disk_usage_ts = now
+            try:
+                root = os.path.abspath(os.sep)
+                du = psutil.disk_usage(root)
+                self._cached_disk_pct = clamp(float(getattr(du, "percent", 0.0)), 0.0, 100.0)
+            except Exception:
+                pass
+        s.disk_pct = self._cached_disk_pct
+
+        # Live Disk read/write MB/s
+        try:
+            dio = psutil.disk_io_counters()
+            if dio is not None:
+                rb = int(getattr(dio, "read_bytes", 0))
+                wb = int(getattr(dio, "write_bytes", 0))
+                if self._initialized:
+                    s.disk_read_mbs = max(0.0, (rb - self._last_disk_r) / (1024.0 * 1024.0 * dt))
+                    s.disk_write_mbs = max(0.0, (wb - self._last_disk_w) / (1024.0 * 1024.0 * dt))
+                self._last_disk_r, self._last_disk_w = rb, wb
+        except Exception:
+            pass
+
+        # Live Network download/upload Mbps
+        try:
+            nio = psutil.net_io_counters()
+            if nio is not None:
+                rx = int(getattr(nio, "bytes_recv", 0))
+                tx = int(getattr(nio, "bytes_sent", 0))
+                if self._initialized:
+                    s.net_down_mbps = max(0.0, (rx - self._last_net_rx) * 8.0 / (1_000_000.0 * dt))
+                    s.net_up_mbps = max(0.0, (tx - self._last_net_tx) * 8.0 / (1_000_000.0 * dt))
+                self._last_net_rx, self._last_net_tx = rx, tx
+        except Exception:
+            pass
+
+        # Battery & AC status
+        try:
+            bat = psutil.sensors_battery() if hasattr(psutil, "sensors_battery") else None
+            if bat is not None:
+                s.battery_pct = clamp(float(getattr(bat, "percent", 100.0)), 0.0, 100.0)
+                s.battery_plugged = bool(getattr(bat, "power_plugged", True))
+        except Exception:
+            pass
+
+        # Thermal sensors (if supported by OS)
+        try:
+            if hasattr(psutil, "sensors_temperatures"):
+                temps = psutil.sensors_temperatures()
+                if temps:
+                    hi = 0.0
+                    for entries in temps.values():
+                        for ent in entries:
+                            cur = getattr(ent, "current", None)
+                            if isinstance(cur, (int, float)) and cur > hi:
+                                hi = float(cur)
+                    s.temp_c = clamp(hi, 0.0, 120.0)
+        except Exception:
+            pass
+
+        # Active process count & sudden launch spike
+        try:
+            pc = len(psutil.pids()) if hasattr(psutil, "pids") else 0
+            if self._initialized and pc > 0:
+                s.proc_delta = max(0, pc - self._last_procs)
+            s.proc_count = pc
+            self._last_procs = pc
+        except Exception:
+            pass
+
+        self._initialized = True
+        return s
+
+
+def evaluate_telemetry_auto_event(s: SystemTelemetrySample) -> Optional[str]:
+    """Maps real-time PC hardware spikes to predefined catalog events (priority order)."""
+    if s.cpu_pct >= 90.0:
+        return "sys_cpu_critical"
+    if s.temp_c >= 82.0:
+        return "sys_temp_critical"
+    if not s.battery_plugged and s.battery_pct <= 15.0:
+        return "pwr_battery_critical_live"
+    if s.ram_pct >= 90.0:
+        return "sys_ram_critical"
+    if (s.disk_read_mbs + s.disk_write_mbs) >= 65.0:
+        return "sys_disk_io_burst"
+    if s.net_down_mbps >= 20.0:
+        return "net_download_burst"
+    if s.net_up_mbps >= 10.0:
+        return "net_upload_burst"
+    if s.cpu_pct >= 72.0:
+        return "sys_cpu_high"
+    if s.ram_pct >= 78.0:
+        return "sys_ram_high"
+    if s.temp_c >= 72.0:
+        return "sys_temp_warm"
+    if s.proc_delta >= 15:
+        return "sys_process_spike"
+    if s.disk_pct >= 92.0:
+        return "sys_disk_almost_full"
+    if not s.battery_plugged and s.battery_pct <= 25.0:
+        return "pwr_battery_low_live"
+    return None
+
+
+def apply_telemetry_to_physics(
+    phys: BehaviorPhysics,
+    s: SystemTelemetrySample,
+    strength: float = 1.0,
+) -> Tuple[float, float]:
+    """
+    Continuously modulates J.A.R.V.I.S. 3D motion, shell expansion, streak stretch,
+    ripples, thermal tint, lightning rate, and ring speed from live PC telemetry.
+    Returns (telemetry_lightning_mult, telemetry_ring_mult).
+    """
+    k = clamp(float(strength), 0.0, 2.0)
+    if k <= 0.001:
+        return 1.0, 1.0
+
+    cpu_n = clamp(s.cpu_pct / 100.0, 0.0, 1.0)
+    ram_n = clamp(s.ram_pct / 100.0, 0.0, 1.0)
+    disk_n = clamp((s.disk_read_mbs + s.disk_write_mbs) / 80.0, 0.0, 1.0)
+    net_n = clamp((s.net_down_mbps + s.net_up_mbps) / 25.0, 0.0, 1.0)
+    temp_n = clamp((s.temp_c - 50.0) / 40.0, 0.0, 1.0) if s.temp_c > 0.0 else 0.0
+    proc_n = clamp(s.proc_delta / 20.0, 0.0, 1.0)
+
+    # CPU -> faster core/rings, brighter nucleus, sharper lightning & pulse frequency
+    phys.speed_core *= 1.0 + 0.95 * cpu_n * k
+    phys.breath_freq *= 1.0 + 0.70 * cpu_n * k
+    phys.core_brightness = clamp(phys.core_brightness + 0.24 * cpu_n * k, 0.35, 1.55)
+
+    # RAM -> expands matrix data-curtain shells & adds structural shell pressure/twist
+    phys.matrix_scale *= 1.0 + 0.14 * max(0.0, ram_n - 0.35) * k
+    phys.breath_amp *= 1.0 + 0.55 * ram_n * k
+    phys.shell_twist += 10.0 * max(0.0, ram_n - 0.50) * k
+
+    # Disk I/O -> stretches horizontal data streaks & boosts orbital data-ripple bursts
+    phys.streak_stretch *= 1.0 + 0.85 * disk_n * k
+    phys.ripple_amp = clamp(phys.ripple_amp + 0.45 * disk_n * k + 0.30 * proc_n * k, 0.0, 1.8)
+
+    # Network I/O -> accelerates outer telemetry crest & expands outer scan aura
+    phys.speed_crest *= 1.0 + 1.15 * net_n * k
+    phys.crest_scale *= 1.0 + 0.10 * net_n * k
+    phys.pulse_speed *= 1.0 + 0.85 * (0.5 * disk_n + 0.5 * net_n) * k
+
+    # Temperature / Low Battery -> subtle fiery-amber thermal tint shift & calm battery-save pacing
+    if temp_n > 0.1:
+        phys.tone_r = clamp(phys.tone_r + 0.08 * temp_n * k, 0.0, 1.15)
+        phys.tone_g = clamp(phys.tone_g - 0.14 * temp_n * k, 0.55, 1.0)
+        phys.tone_b = clamp(phys.tone_b - 0.20 * temp_n * k, 0.40, 1.0)
+    if not s.battery_plugged and s.battery_pct < 25.0:
+        bat_save = 0.75 if s.battery_pct > 15.0 else 1.25
+        phys.speed_rings *= bat_save
+
+    t_light = 1.0 + (1.15 * cpu_n + 0.55 * disk_n + 0.45 * net_n + 0.60 * temp_n + 0.50 * proc_n) * k
+    t_ring = 1.0 + (0.85 * cpu_n + 0.65 * disk_n + 0.75 * net_n) * k
+    return clamp(t_light, 0.2, 4.0), clamp(t_ring, 0.2, 4.5)
+
+
+@dataclass
+class JsonEngineControls:
+    quality: Optional[str] = None
+    bloom: Optional[bool] = None
+    glow_level: Optional[str] = None        # OFF / LOW / MEDIUM / HIGH / ULTRA
+    glow_thickness: Optional[float] = None  # 0.2 .. 2.5 (or THIN/LOW/MEDIUM/HIGH/ULTRA)
+    zoom: Optional[float] = None
+    rot_x: Optional[float] = None
+    rot_y: Optional[float] = None
+    pan_x: Optional[float] = None
+    pan_y: Optional[float] = None
+    auto_orbit: Optional[bool] = None
+    orbit_speed: Optional[float] = None
+    fullscreen: Optional[bool] = None
+    window_width: Optional[Any] = None   # int or "auto"
+    window_height: Optional[Any] = None  # int or "auto"
+    window_scale: Optional[float] = None
+    paused: Optional[bool] = None
+    lightning_rate: Optional[float] = None
+    ring_speed: Optional[float] = None
+    telemetry_reactive: Optional[bool] = None
+    telemetry_auto_events: Optional[bool] = None
+    telemetry_strength: Optional[float] = None
+    reset_camera: bool = False
+    exit_requested: bool = False
+    revision: int = 0
+
+
+_CONTROL_ONLY_KEYS = {
+    "quality",
+    "bloom",
+    "glow",
+    "glow_level",
+    "glow_thickness",
+    "zoom",
+    "rot_x",
+    "rot_y",
+    "pan_x",
+    "pan_y",
+    "auto_orbit",
+    "orbit_speed",
+    "fullscreen",
+    "window_width",
+    "window_height",
+    "window_scale",
+    "paused",
+    "lightning_rate",
+    "ring_speed",
+    "telemetry_reactive",
+    "telemetry_auto_events",
+    "telemetry_strength",
+    "reset_camera",
+    "exit",
+    "text",
+    "transcript",
+}
+
+
+def _parse_bool(val: Any) -> Optional[bool]:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("true", "1", "yes", "on"):
+            return True
+        if s in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
 class LiveJarvisStateHub:
-    def __init__(self, state_path: str = STATE_FILE, udp_port: int = UDP_PORT) -> None:
+    def __init__(self, state_path: str = STATE_FILE, udp_port: int = UDP_PORT, catalog_path: str = CATALOG_FILE) -> None:
         self.state_path = state_path
         self.udp_port = udp_port
+        self.catalog = PredefinedEventCatalog(catalog_path)
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._last_json_state: Dict[str, Any] = {}
         self.signature = JarvisStateSignature()
-        self.transcript = "J.A.R.V.I.S. 3D ONLINE — AT YOUR SERVICE, SIR."
+        self.active_event_id: str = "stt_idle"
+        self.transcript = f"J.A.R.V.I.S. 3D ONLINE — {len(self.catalog.events)} PREDEFINED EVENTS LOADED."
         self.audio_level: Optional[float] = None
         self.cpu_usage: float = 0.0
+        self.telemetry = SystemTelemetrySample()
+        self._telemetry_sampler = LiveTelemetrySampler()
+        self._last_manual_event_ts: float = 0.0
+        self._auto_telemetry_active: bool = False
+        self._telemetry_auto_enabled: bool = True
         self.udp_active: bool = False
+        self.event_lightning_rate: float = 1.0
+        self.event_ring_speed: float = 1.0
+        self.controls = JsonEngineControls()
 
-    def apply_payload(self, payload: Dict[str, Any]) -> None:
+    def _update_controls_locked(self, payload: Dict[str, Any], changed_keys: Optional[List[str]] = None) -> None:
+        c = self.controls
+        changed = False
+        keys_to_check = set(changed_keys) if changed_keys is not None else set(payload.keys())
+
+        if "quality" in keys_to_check and isinstance(payload.get("quality"), str):
+            q = payload["quality"].strip().upper()
+            if q in QUALITY_PROFILES:
+                c.quality = q
+                changed = True
+
+        if "bloom" in keys_to_check:
+            b = _parse_bool(payload.get("bloom"))
+            if b is not None:
+                c.bloom = b
+                changed = True
+
+        if "glow_level" in keys_to_check or "glow" in keys_to_check:
+            gl_raw = payload.get("glow_level", payload.get("glow"))
+            if isinstance(gl_raw, str):
+                gl_up = gl_raw.strip().upper()
+                if gl_up in GLOW_LEVEL_PRESETS:
+                    c.glow_level = gl_up
+                    c.bloom = (gl_up != "OFF")
+                    changed = True
+            elif isinstance(gl_raw, bool):
+                c.bloom = gl_raw
+                c.glow_level = "MEDIUM" if gl_raw else "OFF"
+                changed = True
+
+        if "glow_thickness" in keys_to_check:
+            gt_raw = payload.get("glow_thickness")
+            if isinstance(gt_raw, str) and gt_raw.strip().upper() in GLOW_THICKNESS_PRESETS:
+                c.glow_thickness = GLOW_THICKNESS_PRESETS[gt_raw.strip().upper()]
+                changed = True
+            elif isinstance(gt_raw, (int, float)):
+                c.glow_thickness = clamp(float(gt_raw), 0.20, 2.50)
+                changed = True
+
+        if "zoom" in keys_to_check:
+            zv = payload.get("zoom")
+            if isinstance(zv, str) and zv.strip().lower() in ("reset", "default", "auto"):
+                c.zoom = DEFAULT_ZOOM_DIST
+                changed = True
+            elif isinstance(zv, (int, float)):
+                c.zoom = clamp(float(zv), MIN_ZOOM_DIST, MAX_ZOOM_DIST)
+                changed = True
+
+        if "rot_x" in keys_to_check and isinstance(payload.get("rot_x"), (int, float)):
+            c.rot_x = clamp(float(payload["rot_x"]), -85.0, 85.0)
+            changed = True
+
+        if "rot_y" in keys_to_check and isinstance(payload.get("rot_y"), (int, float)):
+            c.rot_y = float(payload["rot_y"])
+            changed = True
+
+        if "pan_x" in keys_to_check and isinstance(payload.get("pan_x"), (int, float)):
+            c.pan_x = clamp(float(payload["pan_x"]), -12.0, 12.0)
+            changed = True
+
+        if "pan_y" in keys_to_check and isinstance(payload.get("pan_y"), (int, float)):
+            c.pan_y = clamp(float(payload["pan_y"]), -12.0, 12.0)
+            changed = True
+
+        if "auto_orbit" in keys_to_check:
+            b = _parse_bool(payload.get("auto_orbit"))
+            if b is not None:
+                c.auto_orbit = b
+                changed = True
+
+        if "orbit_speed" in keys_to_check and isinstance(payload.get("orbit_speed"), (int, float)):
+            c.orbit_speed = clamp(float(payload["orbit_speed"]), -90.0, 90.0)
+            changed = True
+
+        if "fullscreen" in keys_to_check:
+            b = _parse_bool(payload.get("fullscreen"))
+            if b is not None:
+                c.fullscreen = b
+                changed = True
+
+        if "window_width" in keys_to_check:
+            ww = payload.get("window_width")
+            if isinstance(ww, str) and ww.strip().lower() == "auto":
+                c.window_width = "auto"
+                changed = True
+            elif isinstance(ww, (int, float)) and int(ww) >= MIN_WINDOW_WIDTH:
+                c.window_width = int(ww)
+                changed = True
+
+        if "window_height" in keys_to_check:
+            wh = payload.get("window_height")
+            if isinstance(wh, str) and wh.strip().lower() == "auto":
+                c.window_height = "auto"
+                changed = True
+            elif isinstance(wh, (int, float)) and int(wh) >= MIN_WINDOW_HEIGHT:
+                c.window_height = int(wh)
+                changed = True
+
+        if "window_scale" in keys_to_check and isinstance(payload.get("window_scale"), (int, float)):
+            c.window_scale = clamp(float(payload["window_scale"]), 0.30, 1.0)
+            changed = True
+
+        if "paused" in keys_to_check:
+            b = _parse_bool(payload.get("paused"))
+            if b is not None:
+                c.paused = b
+                changed = True
+
+        if "lightning_rate" in keys_to_check:
+            lr = payload.get("lightning_rate")
+            if lr is None:
+                c.lightning_rate = None
+                changed = True
+            elif isinstance(lr, (int, float)):
+                c.lightning_rate = clamp(float(lr), 0.0, 4.0)
+                changed = True
+
+        if "ring_speed" in keys_to_check:
+            rs = payload.get("ring_speed")
+            if rs is None:
+                c.ring_speed = None
+                changed = True
+            elif isinstance(rs, (int, float)):
+                c.ring_speed = clamp(float(rs), 0.0, 5.0)
+                changed = True
+
+        if "telemetry_reactive" in keys_to_check:
+            b = _parse_bool(payload.get("telemetry_reactive"))
+            if b is not None:
+                c.telemetry_reactive = b
+                changed = True
+
+        if "telemetry_auto_events" in keys_to_check:
+            b = _parse_bool(payload.get("telemetry_auto_events"))
+            if b is not None:
+                c.telemetry_auto_events = b
+                self._telemetry_auto_enabled = b
+                changed = True
+
+        if "telemetry_strength" in keys_to_check and isinstance(payload.get("telemetry_strength"), (int, float)):
+            c.telemetry_strength = clamp(float(payload["telemetry_strength"]), 0.0, 2.0)
+            changed = True
+
+        if "reset_camera" in keys_to_check and _parse_bool(payload.get("reset_camera")) is True:
+            c.reset_camera = True
+            changed = True
+
+        if "exit" in keys_to_check and _parse_bool(payload.get("exit")) is True:
+            c.exit_requested = True
+            changed = True
+
+        if changed:
+            c.revision += 1
+
+    def apply_payload(self, payload: Dict[str, Any], changed_keys: Optional[List[str]] = None) -> None:
+        # 1. Always process JSON engine controls first
+        with self._lock:
+            self._update_controls_locked(payload, changed_keys=changed_keys)
+
+        # 2. Check if any non-control state/event keys were included or changed
+        effective_keys = changed_keys if changed_keys else list(payload.keys())
+        has_state_keys = any(k not in _CONTROL_ONLY_KEYS for k in effective_keys)
+        if not has_state_keys:
+            raw_audio = payload.get("audio_level", payload.get("audio"))
+            if isinstance(raw_audio, (int, float)):
+                with self._lock:
+                    self.audio_level = clamp(float(raw_audio), 0.0, 1.0)
+            return
+
+        # 3. Match predefined catalog event (prioritizing keys that just changed, e.g. light: off -> on)
+        matched = self.catalog.match_event(payload, changed_keys=changed_keys)
+        if matched is not None:
+            sig, label, cat_audio = _catalog_entry_to_signature(matched)
+            # Allow explicit JSON overrides on top of matched catalog event
+            pat_ov = payload.get("pattern")
+            if isinstance(pat_ov, str) and pat_ov.lower() in CHOREOGRAPHY_PATTERNS:
+                sig = JarvisStateSignature(
+                    mode=sig.mode,
+                    domain=sig.domain,
+                    pattern=pat_ov.lower(),
+                    intensity=sig.intensity,
+                    tone=sig.tone,
+                    raw_event=sig.raw_event,
+                )
+            tone_ov = payload.get("tone")
+            if isinstance(tone_ov, str) and tone_ov.lower() in TONE_NAMES:
+                sig = JarvisStateSignature(
+                    mode=sig.mode,
+                    domain=sig.domain,
+                    pattern=sig.pattern,
+                    intensity=sig.intensity,
+                    tone=tone_ov.lower(),
+                    raw_event=sig.raw_event,
+                )
+            inten_ov = payload.get("intensity")
+            if isinstance(inten_ov, (int, float)):
+                sig = JarvisStateSignature(
+                    mode=sig.mode,
+                    domain=sig.domain,
+                    pattern=sig.pattern,
+                    intensity=int(clamp(float(inten_ov), 0.0, float(INTENSITY_LEVELS - 1))),
+                    tone=sig.tone,
+                    raw_event=sig.raw_event,
+                )
+            txt = str(payload.get("text") or payload.get("transcript") or label)
+            raw_audio = payload.get("audio_level", payload.get("audio"))
+            audio = clamp(float(raw_audio), 0.0, 1.0) if isinstance(raw_audio, (int, float)) else cat_audio
+            ev_lr = float(matched.get("lightning_rate", 1.0)) if isinstance(matched.get("lightning_rate"), (int, float)) else 1.0
+            ev_rs = float(matched.get("ring_speed", 1.0)) if isinstance(matched.get("ring_speed"), (int, float)) else 1.0
+            with self._lock:
+                self.signature = sig
+                self.active_event_id = str(matched.get("id", sig.raw_event))
+                self.transcript = txt
+                self.audio_level = audio
+                self.event_lightning_rate = clamp(ev_lr, 0.1, 4.0)
+                self.event_ring_speed = clamp(ev_rs, 0.1, 5.0)
+                self._last_manual_event_ts = time.monotonic()
+                self._auto_telemetry_active = False
+            return
+
+        # 4. Fallback to compositional 76,800-state resolver
         sig, txt, audio = resolve_event_payload(payload)
         with self._lock:
             self.signature = sig
+            self.active_event_id = sig.raw_event
             if txt is not None:
                 self.transcript = txt
             self.audio_level = audio
+            self.event_lightning_rate = 1.0
+            self.event_ring_speed = 1.0
+            self._last_manual_event_ts = time.monotonic()
+            self._auto_telemetry_active = False
+
+    def trigger_catalog_event(self, event_id: str) -> bool:
+        entry = self.catalog.by_id.get(event_id.lower())
+        if entry is None:
+            return False
+        sig, label, audio = _catalog_entry_to_signature(entry)
+        ev_lr = float(entry.get("lightning_rate", 1.0)) if isinstance(entry.get("lightning_rate"), (int, float)) else 1.0
+        ev_rs = float(entry.get("ring_speed", 1.0)) if isinstance(entry.get("ring_speed"), (int, float)) else 1.0
+        with self._lock:
+            self.signature = sig
+            self.active_event_id = str(entry.get("id", event_id))
+            self.transcript = label
+            self.audio_level = audio
+            self.event_lightning_rate = clamp(ev_lr, 0.1, 4.0)
+            self.event_ring_speed = clamp(ev_rs, 0.1, 5.0)
+        return True
 
     def set_signature(self, sig: JarvisStateSignature, transcript: Optional[str] = None) -> None:
         with self._lock:
             self.signature = sig
+            self.active_event_id = sig.raw_event
             self.audio_level = None
             if transcript is not None:
                 self.transcript = transcript
 
-    def snapshot(self) -> Tuple[JarvisStateSignature, str, Optional[float], float]:
+    def snapshot(self) -> Tuple[JarvisStateSignature, str, Optional[float], SystemTelemetrySample, float, float, JsonEngineControls]:
         with self._lock:
-            return self.signature, self.transcript, self.audio_level, self.cpu_usage
+            ctrl_copy = JsonEngineControls(
+                quality=self.controls.quality,
+                bloom=self.controls.bloom,
+                glow_level=self.controls.glow_level,
+                glow_thickness=self.controls.glow_thickness,
+                zoom=self.controls.zoom,
+                rot_x=self.controls.rot_x,
+                rot_y=self.controls.rot_y,
+                pan_x=self.controls.pan_x,
+                pan_y=self.controls.pan_y,
+                auto_orbit=self.controls.auto_orbit,
+                orbit_speed=self.controls.orbit_speed,
+                fullscreen=self.controls.fullscreen,
+                window_width=self.controls.window_width,
+                window_height=self.controls.window_height,
+                window_scale=self.controls.window_scale,
+                paused=self.controls.paused,
+                lightning_rate=self.controls.lightning_rate,
+                ring_speed=self.controls.ring_speed,
+                telemetry_reactive=self.controls.telemetry_reactive,
+                telemetry_auto_events=self.controls.telemetry_auto_events,
+                telemetry_strength=self.controls.telemetry_strength,
+                reset_camera=self.controls.reset_camera,
+                exit_requested=self.controls.exit_requested,
+                revision=self.controls.revision,
+            )
+            # Consume one-shot camera/position overrides so mouse drag/zoom never snaps back on later JSON updates
+            self.controls.zoom = None
+            self.controls.rot_x = None
+            self.controls.rot_y = None
+            self.controls.pan_x = None
+            self.controls.pan_y = None
+            self.controls.reset_camera = False
+            return (
+                self.signature,
+                self.transcript,
+                self.audio_level,
+                self.telemetry,
+                self.event_lightning_rate,
+                self.event_ring_speed,
+                ctrl_copy,
+            )
 
     def start(self) -> None:
         if not os.path.exists(self.state_path):
@@ -2027,13 +2914,34 @@ class LiveJarvisStateHub:
                 with open(self.state_path, "w", encoding="utf-8") as f:
                     json.dump(
                         {
-                            "event": "idle",
-                            "text": self.transcript,
-                            "mode": "idle",
-                            "domain": "core",
-                            "pattern": "stark_sphere",
-                            "intensity": 3,
-                            "tone": "stark_orange",
+                            "event": "stt_idle",
+                            "stt": "idle",
+                            "tts": "idle",
+                            "ai_state": "idle",
+                            "light": "on",
+                            "main_door": "locked",
+                            "ac": "auto",
+                            "wifi": "connected",
+                            "weather": "clear_day",
+                            "audio_level": 0.0,
+                            "quality": "HIGH",
+                            "bloom": True,
+                            "glow_level": "MEDIUM",
+                            "glow_thickness": 0.68,
+                            "zoom": DEFAULT_ZOOM_DIST,
+                            "pan_x": 0.0,
+                            "pan_y": 0.0,
+                            "auto_orbit": True,
+                            "orbit_speed": 6.2,
+                            "fullscreen": False,
+                            "window_width": "auto",
+                            "window_height": "auto",
+                            "window_scale": DEFAULT_WINDOW_SCALE,
+                            "telemetry_reactive": True,
+                            "telemetry_auto_events": True,
+                            "telemetry_strength": 1.0,
+                            "paused": False,
+                            "exit": False,
                         },
                         f,
                         indent=2,
@@ -2051,12 +2959,24 @@ class LiveJarvisStateHub:
         last_cpu = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
-            if now - last_cpu >= 0.5:
+            if now - last_cpu >= 0.4:
                 last_cpu = now
                 try:
-                    cpu = float(psutil.cpu_percent(interval=None))
+                    sample = self._telemetry_sampler.sample()
+                    auto_ev = evaluate_telemetry_auto_event(sample)
                     with self._lock:
-                        self.cpu_usage = cpu
+                        self.cpu_usage = sample.cpu_pct
+                        self.telemetry = sample
+                        allow_auto = self._telemetry_auto_enabled and ((now - self._last_manual_event_ts) >= 12.0)
+                    if allow_auto:
+                        if auto_ev is not None and auto_ev != self.active_event_id:
+                            if self.trigger_catalog_event(auto_ev):
+                                with self._lock:
+                                    self._auto_telemetry_active = True
+                        elif auto_ev is None and self._auto_telemetry_active:
+                            self.trigger_catalog_event("stt_idle")
+                            with self._lock:
+                                self._auto_telemetry_active = False
                 except Exception:
                     pass
             try:
@@ -2067,7 +2987,9 @@ class LiveJarvisStateHub:
                         with open(self.state_path, "r", encoding="utf-8") as f:
                             data = json.load(f)
                         if isinstance(data, dict):
-                            self.apply_payload(data)
+                            changed = [k for k, v in data.items() if self._last_json_state.get(k) != v]
+                            self._last_json_state = dict(data)
+                            self.apply_payload(data, changed_keys=changed)
             except Exception:
                 pass
             time.sleep(0.06)
@@ -2082,25 +3004,25 @@ class LiveJarvisStateHub:
             while not self._stop.is_set():
                 try:
                     raw, _ = sock.recvfrom(8192)
-                    data = json.loads(raw.decode("utf-8"))
-                    if isinstance(data, dict):
-                        self.apply_payload(data)
                 except socket.timeout:
                     continue
+                except OSError:
+                    break
+                try:
+                    data = json.loads(raw.decode("utf-8"))
+                    if isinstance(data, dict):
+                        changed = [k for k, v in data.items() if self._last_json_state.get(k) != v]
+                        self._last_json_state.update(data)
+                        self.apply_payload(data, changed_keys=changed)
                 except Exception:
-                    continue
+                    pass
         except OSError:
             self.udp_active = False
         finally:
             try:
                 sock.close()
-            except Exception:
+            except OSError:
                 pass
-
-
-# ============================================================================
-# 8. CAMERA BILLBOARDS & STARK HUD OVERLAY
-# ============================================================================
 
 
 def compute_camera_basis(rot_x_deg: float, rot_y_deg: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -2135,159 +3057,105 @@ def draw_billboard(
     glVertex3f(cx - rx + ux, cy - ry + uy, cz - rz + uz)
 
 
-class StarkHUDOverlay:
+def detect_screen_window_size(scale: float = DEFAULT_WINDOW_SCALE) -> Tuple[int, int]:
+    """Auto-detect the user's PC monitor resolution and compute a clean adaptive window size."""
+    sc = clamp(float(scale), 0.30, 1.0)
+    try:
+        info = pygame.display.Info()
+        sw = int(getattr(info, "current_w", 0) or 0)
+        sh = int(getattr(info, "current_h", 0) or 0)
+        if sw >= MIN_WINDOW_WIDTH and sh >= MIN_WINDOW_HEIGHT:
+            return max(MIN_WINDOW_WIDTH, int(sw * sc)), max(MIN_WINDOW_HEIGHT, int(sh * sc))
+    except Exception:
+        pass
+    return 960, 600
+
+
+# ============================================================================
+# 9. MAIN 4K MOVIE-MATCHED J.A.R.V.I.S. 3D ENGINE (100% JSON-CONTROLLED)
+# ============================================================================
+
+
+class OrganicLifeEngine:
+    """
+    Subtle, non-repeating motion dynamics: aperiodic breathing, gentle attention
+    micro-glances, natural rotational cadence easing, and speech phrasing.
+    """
+
     def __init__(self) -> None:
-        self.font_title = pygame.font.SysFont("consolas,dejavusansmono,monospace", 18, bold=True)
-        self.font_body = pygame.font.SysFont("consolas,dejavusansmono,monospace", 13)
-        self.font_small = pygame.font.SysFont("consolas,dejavusansmono,monospace", 11)
-        self._tex_id: Optional[int] = None
-        self._tex_w = 0
-        self._tex_h = 0
-        self._last_key = ""
+        self._rng = random.Random()
+        self.gaze_x: float = 0.0
+        self.gaze_y: float = 0.0
+        self.gaze_z: float = 0.0
+        self._target_gx: float = 0.0
+        self._target_gy: float = 0.0
+        self._target_gz: float = 0.0
+        self._next_glance_t: float = 2.4
+        self.cadence: float = 1.0
+        self._target_cadence: float = 1.0
+        self._next_cadence_t: float = 3.1
 
-    def release(self) -> None:
-        if self._tex_id is not None:
-            try:
-                glDeleteTextures([self._tex_id])
-            except Exception:
-                pass
-            self._tex_id = None
+    def update(self, t: float, dt: float) -> Tuple[float, float, float]:
+        if t >= self._next_glance_t:
+            self._next_glance_t = t + self._rng.uniform(2.6, 6.2)
+            self._target_gx = self._rng.uniform(-5.5, 5.5)
+            self._target_gy = self._rng.uniform(-7.0, 7.0)
+            self._target_gz = self._rng.uniform(-4.5, 4.5)
 
-    def _rebuild(
-        self,
-        sig: JarvisStateSignature,
-        transcript: str,
-        cpu: float,
-        fps: float,
-        quality: str,
-        bloom: bool,
-        zoom_dist: float,
-    ) -> None:
-        w, h = 724, 146
-        surf = pygame.Surface((w, h), pygame.SRCALPHA)
-        surf.fill((0, 0, 0, 0))
-        gold_hi = (255, 232, 152, 242)
-        gold_mid = (255, 152, 28, 224)
-        gold_dim = (204, 108, 18, 178)
+        if t >= self._next_cadence_t:
+            self._next_cadence_t = t + self._rng.uniform(2.2, 5.4)
+            self._target_cadence = self._rng.uniform(0.76, 1.24)
 
-        pygame.draw.line(surf, gold_mid, (8, 8), (34, 8), 2)
-        pygame.draw.line(surf, gold_mid, (8, 8), (8, 34), 2)
-        pygame.draw.line(surf, gold_dim, (18, 38), (w - 18, 38), 1)
+        k_gaze = 1.0 - math.exp(-1.45 * dt)
+        self.gaze_x = lerp(self.gaze_x, self._target_gx, k_gaze)
+        self.gaze_y = lerp(self.gaze_y, self._target_gy, k_gaze)
+        self.gaze_z = lerp(self.gaze_z, self._target_gz, k_gaze)
 
-        title = f"J.A.R.V.I.S. 3D  //  STATE #{sig.state_id:05d} / {TOTAL_COMPOSITIONAL_STATES:,}"
-        surf.blit(self.font_title.render(title, True, gold_hi), (20, 13))
+        k_cad = 1.0 - math.exp(-1.10 * dt)
+        self.cadence = lerp(self.cadence, self._target_cadence, k_cad)
 
-        row1 = f"MODE: {sig.mode.upper():<11} | FORMATION: {sig.pattern.upper():<18} | DOMAIN: {sig.domain.upper()}"
-        surf.blit(self.font_body.render(row1, True, gold_mid), (20, 46))
+        # Aperiodic 3-axis hover (golden-ratio harmonics never visibly loop)
+        hx = 0.028 * math.sin(t * 0.53 + 0.4) + 0.014 * math.sin(t * 0.858 + 2.1)
+        hy = 0.055 * math.sin(t * 0.89) + 0.026 * math.sin(t * 1.44 + 1.3) + 0.011 * math.sin(t * 0.34 + 2.9)
+        hz = 0.022 * math.sin(t * 0.47 + 1.7)
+        return hx, hy, hz
 
-        zone = "CORE" if zoom_dist < 1.1 else ("SHELL" if zoom_dist < 3.2 else "EXTERIOR")
-        blm = "ON" if bloom else "OFF"
-        row2 = f"ZOOM: {zoom_dist:4.2f} ({zone}) | BLOOM: {blm} | CPU: {cpu:4.1f}% | FPS: {fps:4.1f} | {quality}"
-        surf.blit(self.font_body.render(row2, True, gold_mid), (20, 68))
+    @staticmethod
+    def breath(t: float, freq: float, amp: float) -> float:
+        w = (
+            0.62 * math.sin(t * freq)
+            + 0.26 * math.sin(t * freq * 1.61803 + 1.15)
+            + 0.12 * math.sin(t * freq * 0.38197 + 2.45)
+        )
+        return w * amp
 
-        txt = (transcript[:80] + "...") if len(transcript) > 83 else transcript
-        surf.blit(self.font_body.render(f"> {txt}", True, gold_hi), (20, 92))
-
-        hint = f"[Drag/Scroll/+/-] Orbit & Deep Zoom  [G/P] Morph Formation  [1-0] Modes  [V] Bloom  [Q] {quality}"
-        surf.blit(self.font_small.render(hint, True, gold_dim), (20, 119))
-
-        raw = pygame.image.tostring(surf, "RGBA", True)
-        if self._tex_id is None:
-            self._tex_id = int(glGenTextures(1))
-        glBindTexture(GL_TEXTURE_2D, self._tex_id)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR)
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, raw)
-        glBindTexture(GL_TEXTURE_2D, 0)
-        self._tex_w, self._tex_h = w, h
-
-    def draw(
-        self,
-        win_w: int,
-        win_h: int,
-        sig: JarvisStateSignature,
-        transcript: str,
-        cpu: float,
-        fps: float,
-        quality: str,
-        bloom: bool,
-        zoom_dist: float,
-    ) -> None:
-        key = f"{sig.state_id}|{transcript}|{int(cpu)}|{int(fps)}|{quality}|{bloom}|{zoom_dist:.1f}"
-        if key != self._last_key or self._tex_id is None:
-            self._last_key = key
-            self._rebuild(sig, transcript, cpu, fps, quality, bloom, zoom_dist)
-        if self._tex_id is None:
-            return
-
-        glMatrixMode(GL_PROJECTION)
-        glPushMatrix()
-        glLoadIdentity()
-        glOrtho(0, win_w, 0, win_h, -1, 1)
-        glMatrixMode(GL_MODELVIEW)
-        glPushMatrix()
-        glLoadIdentity()
-
-        glDisableClientState(GL_VERTEX_ARRAY)
-        glDisableClientState(GL_COLOR_ARRAY)
-        glEnable(GL_TEXTURE_2D)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
-        glBindTexture(GL_TEXTURE_2D, self._tex_id)
-        glColor4f(1.0, 1.0, 1.0, 1.0)
-
-        x0, y0 = 18, win_h - self._tex_h - 16
-        x1, y1 = x0 + self._tex_w, y0 + self._tex_h
-        glBegin(GL_QUADS)
-        glTexCoord2f(0.0, 0.0)
-        glVertex2f(x0, y0)
-        glTexCoord2f(1.0, 0.0)
-        glVertex2f(x1, y0)
-        glTexCoord2f(1.0, 1.0)
-        glVertex2f(x1, y1)
-        glTexCoord2f(0.0, 1.0)
-        glVertex2f(x0, y1)
-        glEnd()
-
-        glBindTexture(GL_TEXTURE_2D, 0)
-        glDisable(GL_TEXTURE_2D)
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
-        glEnableClientState(GL_VERTEX_ARRAY)
-        glEnableClientState(GL_COLOR_ARRAY)
-
-        glPopMatrix()
-        glMatrixMode(GL_PROJECTION)
-        glPopMatrix()
-        glMatrixMode(GL_MODELVIEW)
-
-
-# ============================================================================
-# 9. MAIN 4K MOVIE-MATCHED J.A.R.V.I.S. 3D ENGINE
-# ============================================================================
-
-QUICK_MODE_KEYS: Dict[int, Tuple[str, str, str, int, str]] = {
-    K_1: ("idle", "core", "stark_sphere", 3, "J.A.R.V.I.S. 3D ONLINE — AT YOUR SERVICE, SIR."),
-    K_2: ("speaking", "audio", "matrix_curtain", 5, "ALL SYSTEMS AT 100%, SIR. READY FOR DEPLOYMENT."),
-    K_3: ("listening", "audio", "equatorial_platter", 4, "LISTENING, SIR..."),
-    K_4: ("thinking", "quantum", "helix_vortex", 5, "RUNNING QUANTUM MATRIX SIMULATIONS..."),
-    K_5: ("scanning", "vision", "polar_scanner", 5, "SCANNING PERIMETER & DIAGNOSTIC ARRAYS..."),
-    K_6: ("analyzing", "telemetry", "vertical_gyro", 5, "ANALYZING TELEMETRY & STRUCTURAL HARMONICS..."),
-    K_7: ("calculating", "reactor", "quantum_lock", 6, "ARC REACTOR OUTPUT OPTIMAL."),
-    K_8: ("diagnostics", "armor", "crest_bloom", 5, "MARK XLIII DIAGNOSTICS COMPLETE."),
-    K_9: ("defense", "security", "cloud_burst", 7, "DEFENSE PROTOCOLS ENGAGED — DATA MATRIX EXPANDING."),
-    K_0: ("hibernating", "core", "core_collapse", 0, "ENTERING LOW-POWER STANDBY, SIR."),
-}
+    @staticmethod
+    def speech_envelope(t: float, base_amp: float) -> float:
+        # Natural syllable bursts with brief conversational pauses between phrases
+        phrase = 0.5 + 0.5 * math.sin(t * 1.85 + 0.4 * math.sin(t * 0.63))
+        syllable = 0.48 + 0.34 * math.sin(t * 9.8 + math.sin(t * 2.7)) + 0.18 * math.sin(t * 19.3)
+        u = clamp((phrase - 0.18) / (0.55 - 0.18), 0.0, 1.0)
+        gate = u * u * (3.0 - 2.0 * u)
+        return clamp(base_amp * syllable * (0.22 + 0.78 * gate), 0.0, 1.0)
 
 
 class JarvisMovieEngine:
     def __init__(self, initial_quality: str = "HIGH") -> None:
-        self.width = WINDOW_WIDTH
-        self.height = WINDOW_HEIGHT
+        self.width = 0
+        self.height = 0
+        self._windowed_size: Tuple[int, int] = (960, 600)
+        self._window_scale: float = DEFAULT_WINDOW_SCALE
         self.fullscreen = False
         self.quality_idx = QUALITY_ORDER.index(initial_quality) if initial_quality in QUALITY_ORDER else 2
 
-        self.show_hud = True
         self.auto_orbit = True
+        self.orbit_speed = 6.2
         self.show_bloom = True
+        self.glow_level = "MEDIUM"
+        self.glow_thickness = 0.68
+        self.telemetry_reactive = True
+        self.telemetry_strength = 1.0
+        self.paused = False
 
         self.cam_dist = DEFAULT_ZOOM_DIST
         self.cam_dist_target = DEFAULT_ZOOM_DIST
@@ -2295,10 +3163,16 @@ class JarvisMovieEngine:
         self.cam_rot_y = 0.0
         self.cam_vel_x = 0.0
         self.cam_vel_y = 0.0
+        self.pan_x = 0.0
+        self.pan_y = 0.0
+        self.pan_x_target = 0.0
+        self.pan_y_target = 0.0
         self.left_down = False
+        self.right_down = False
 
         self.hub = LiveJarvisStateHub(STATE_FILE, UDP_PORT)
         self.physics = BehaviorPhysics()
+        self.life = OrganicLifeEngine()
         self.bloom = HardwareOpticalBloomPass()
 
         self.holo: Optional[JarvisMovieHologram] = None
@@ -2310,14 +3184,10 @@ class JarvisMovieEngine:
 
         self.nucleus_tex: int = 0
         self.glint_tex: int = 0
-        self.hud: Optional[StarkHUDOverlay] = None
-
-    def _apply_zoom_step(self, wheel_delta: float) -> None:
-        factor = math.pow(0.86, wheel_delta)
-        self.cam_dist_target = clamp(self.cam_dist_target * factor, MIN_ZOOM_DIST, MAX_ZOOM_DIST)
+        self._last_ctrl_rev: int = -1
 
     def _setup_gl(self) -> None:
-        glViewport(0, 0, self.width, self.height)
+        glViewport(0, 0, max(1, self.width), max(1, self.height))
         glEnable(GL_BLEND)
         glBlendFunc(GL_SRC_ALPHA, GL_ONE)
         glDisable(GL_DEPTH_TEST)
@@ -2344,7 +3214,7 @@ class JarvisMovieEngine:
                 layer.release_vbo()
 
         profile = QUALITY_PROFILES[quality_name]
-        print(f"[J.A.R.V.I.S. 3D] Forging 4K Movie-Matched Hologram ({profile.name})...")
+        print(f"[J.A.R.V.I.S. v1.0] Initializing {profile.name} profile...")
         self._build_textures()
         self.holo = build_movie_jarvis_hologram(profile)
         for layer in self.holo.layers:
@@ -2358,26 +3228,32 @@ class JarvisMovieEngine:
         self.rot_z = [0.0] * n
         total_v = sum(l.vertex_count for l in self.holo.layers)
         print(
-            f"[J.A.R.V.I.S. 3D] Online: {n} transparent optical layers + bloom, "
-            f"{total_v:,} verts, {TOTAL_COMPOSITIONAL_STATES:,} morphing states."
+            f"[J.A.R.V.I.S. v1.0] Ready: {n} layers, {total_v:,} vertices, {len(self.hub.catalog.events)} events."
         )
 
-    def _toggle_fullscreen(self) -> None:
-        self.fullscreen = not self.fullscreen
-        flags = DOUBLEBUF | OPENGL | (FULLSCREEN if self.fullscreen else RESIZABLE)
-        if self.fullscreen:
-            info = pygame.display.Info()
-            self.width, self.height = info.current_w, info.current_h
+    def _apply_display_mode(self, width: int, height: int, fullscreen: bool) -> None:
+        self.fullscreen = fullscreen
+        flags = DOUBLEBUF | OPENGL | (FULLSCREEN if fullscreen else RESIZABLE)
+        if fullscreen:
+            try:
+                info = pygame.display.Info()
+                fw = int(getattr(info, "current_w", 0) or 0)
+                fh = int(getattr(info, "current_h", 0) or 0)
+                self.width = fw if fw >= MIN_WINDOW_WIDTH else max(MIN_WINDOW_WIDTH, width)
+                self.height = fh if fh >= MIN_WINDOW_HEIGHT else max(MIN_WINDOW_HEIGHT, height)
+            except Exception:
+                self.width, self.height = max(MIN_WINDOW_WIDTH, width), max(MIN_WINDOW_HEIGHT, height)
         else:
-            self.width, self.height = WINDOW_WIDTH, WINDOW_HEIGHT
+            self.width = max(MIN_WINDOW_WIDTH, int(width))
+            self.height = max(MIN_WINDOW_HEIGHT, int(height))
+            self._windowed_size = (self.width, self.height)
+
         pygame.display.set_mode((self.width, self.height), flags)
         self._setup_gl()
         self.nucleus_tex = self.glint_tex = 0
         self.bloom.tex_id = None
         self.bloom.failed = False
         self._build_textures()
-        if self.hud is not None:
-            self.hud._tex_id = None
         if self.holo is not None:
             for layer in self.holo.layers:
                 layer.vbo_pos = None
@@ -2385,112 +3261,120 @@ class JarvisMovieEngine:
                 layer.vbo_glow_col = None
                 layer.upload_vbo()
 
+    def _apply_json_controls(self, ctrl: JsonEngineControls) -> bool:
+        """Apply all live JSON engine controls. Returns False if exit was requested."""
+        if ctrl.exit_requested:
+            return False
+        if ctrl.revision == self._last_ctrl_rev:
+            return True
+        self._last_ctrl_rev = ctrl.revision
+
+        if ctrl.quality is not None and ctrl.quality in QUALITY_ORDER:
+            new_idx = QUALITY_ORDER.index(ctrl.quality)
+            if new_idx != self.quality_idx:
+                self.quality_idx = new_idx
+                self._load_quality(ctrl.quality)
+
+        if ctrl.glow_level is not None and ctrl.glow_level in GLOW_LEVEL_PRESETS:
+            self.glow_level = ctrl.glow_level
+            self.show_bloom = (ctrl.glow_level != "OFF")
+
+        if ctrl.bloom is not None:
+            self.show_bloom = ctrl.bloom
+            if not ctrl.bloom:
+                self.glow_level = "OFF"
+            elif self.glow_level == "OFF":
+                self.glow_level = "MEDIUM"
+
+        if ctrl.glow_thickness is not None:
+            self.glow_thickness = clamp(ctrl.glow_thickness, 0.20, 2.50)
+
+        if ctrl.auto_orbit is not None:
+            self.auto_orbit = ctrl.auto_orbit
+
+        if ctrl.orbit_speed is not None:
+            self.orbit_speed = ctrl.orbit_speed
+
+        if ctrl.telemetry_reactive is not None:
+            self.telemetry_reactive = ctrl.telemetry_reactive
+
+        if ctrl.telemetry_strength is not None:
+            self.telemetry_strength = clamp(ctrl.telemetry_strength, 0.0, 2.0)
+
+        if ctrl.paused is not None:
+            self.paused = ctrl.paused
+
+        if ctrl.reset_camera:
+            self.cam_dist_target = DEFAULT_ZOOM_DIST
+            self.cam_rot_x = 10.0
+            self.cam_rot_y = 0.0
+            self.cam_vel_x = 0.0
+            self.cam_vel_y = 0.0
+            self.pan_x_target = 0.0
+            self.pan_y_target = 0.0
+
+        if ctrl.zoom is not None:
+            self.cam_dist_target = clamp(ctrl.zoom, MIN_ZOOM_DIST, MAX_ZOOM_DIST)
+
+        if ctrl.rot_x is not None:
+            self.cam_rot_x = clamp(ctrl.rot_x, -85.0, 85.0)
+            self.cam_vel_x = 0.0
+
+        if ctrl.rot_y is not None:
+            self.cam_rot_y = ctrl.rot_y
+            self.cam_vel_y = 0.0
+
+        if ctrl.pan_x is not None:
+            self.pan_x_target = clamp(ctrl.pan_x, -12.0, 12.0)
+
+        if ctrl.pan_y is not None:
+            self.pan_y_target = clamp(ctrl.pan_y, -12.0, 12.0)
+
+        # Dynamic screen sizing / fullscreen via JSON
+        if ctrl.window_scale is not None:
+            self._window_scale = ctrl.window_scale
+
+        want_fs = self.fullscreen if ctrl.fullscreen is None else ctrl.fullscreen
+        auto_w, auto_h = detect_screen_window_size(self._window_scale)
+        target_w = self._windowed_size[0]
+        target_h = self._windowed_size[1]
+        if ctrl.window_width == "auto":
+            target_w = auto_w
+        elif isinstance(ctrl.window_width, int):
+            target_w = max(MIN_WINDOW_WIDTH, ctrl.window_width)
+        if ctrl.window_height == "auto":
+            target_h = auto_h
+        elif isinstance(ctrl.window_height, int):
+            target_h = max(MIN_WINDOW_HEIGHT, ctrl.window_height)
+
+        size_changed = (not want_fs) and (target_w != self.width or target_h != self.height)
+        if want_fs != self.fullscreen or size_changed:
+            self._apply_display_mode(target_w, target_h, want_fs)
+
+        return True
+
+    def _apply_zoom_step(self, wheel_delta: float) -> None:
+        factor = math.pow(0.86, wheel_delta)
+        self.cam_dist_target = clamp(self.cam_dist_target * factor, MIN_ZOOM_DIST, MAX_ZOOM_DIST)
+
     def _handle_events(self) -> bool:
+        """OS window events + smooth mouse controls (Left-Drag rotate, Right/Middle-Drag move/pan, Scroll zoom). Zero keyboard controls."""
         for ev in pygame.event.get():
             if ev.type == QUIT:
                 return False
-            if ev.type == VIDEORESIZE and not self.fullscreen:
-                self.width, self.height = max(320, ev.w), max(240, ev.h)
+            elif ev.type == VIDEORESIZE and not self.fullscreen:
+                self.width = max(MIN_WINDOW_WIDTH, int(ev.w))
+                self.height = max(MIN_WINDOW_HEIGHT, int(ev.h))
+                self._windowed_size = (self.width, self.height)
                 glViewport(0, 0, self.width, self.height)
-            elif ev.type == KEYDOWN:
-                if ev.key == K_ESCAPE:
-                    return False
-                elif ev.key in QUICK_MODE_KEYS:
-                    m, d, p, inten, txt = QUICK_MODE_KEYS[ev.key]
-                    cur_sig, _, _, _ = self.hub.snapshot()
-                    self.hub.set_signature(
-                        JarvisStateSignature(mode=m, domain=d, pattern=p, intensity=inten, tone=cur_sig.tone, raw_event=m),
-                        txt,
-                    )
-                elif ev.key == K_n:
-                    cur_sig, _, _, _ = self.hub.snapshot()
-                    nxt = JarvisStateSignature.from_state_id(cur_sig.state_id + 1)
-                    self.hub.set_signature(nxt, f"STATE #{nxt.state_id:05d}: {nxt.pattern.upper()} / {nxt.mode.upper()}")
-                elif ev.key == K_b:
-                    cur_sig, _, _, _ = self.hub.snapshot()
-                    prv = JarvisStateSignature.from_state_id(cur_sig.state_id - 1)
-                    self.hub.set_signature(prv, f"STATE #{prv.state_id:05d}: {prv.pattern.upper()} / {prv.mode.upper()}")
-                elif ev.key == K_g:
-                    # Pick a random state with a DIFFERENT structural formation so every press visibly morphs!
-                    cur_sig, _, _, _ = self.hub.snapshot()
-                    for _ in range(8):
-                        rid = random.randint(0, TOTAL_COMPOSITIONAL_STATES - 1)
-                        rsig = JarvisStateSignature.from_state_id(rid)
-                        if rsig.pattern != cur_sig.pattern:
-                            break
-                    self.hub.set_signature(
-                        rsig,
-                        f"MORPH #{rsig.state_id:05d}: {rsig.pattern.upper()} ({rsig.mode.upper()} / {rsig.domain.upper()})",
-                    )
-                elif ev.key == K_p:
-                    cur_sig, _, _, _ = self.hub.snapshot()
-                    p_idx = (CHOREOGRAPHY_PATTERNS.index(cur_sig.pattern) + 1) % len(CHOREOGRAPHY_PATTERNS)
-                    nxt_pat = CHOREOGRAPHY_PATTERNS[p_idx]
-                    self.hub.set_signature(
-                        JarvisStateSignature(
-                            mode=cur_sig.mode,
-                            domain=cur_sig.domain,
-                            pattern=nxt_pat,
-                            intensity=cur_sig.intensity,
-                            tone=cur_sig.tone,
-                            raw_event=cur_sig.raw_event,
-                        ),
-                        f"FORMATION: {nxt_pat.upper()}",
-                    )
-                elif ev.key in (K_LEFTBRACKET, K_RIGHTBRACKET):
-                    cur_sig, txt, _, _ = self.hub.snapshot()
-                    delta = -1 if ev.key == K_LEFTBRACKET else 1
-                    self.hub.set_signature(
-                        JarvisStateSignature(
-                            mode=cur_sig.mode,
-                            domain=cur_sig.domain,
-                            pattern=cur_sig.pattern,
-                            intensity=int(clamp(cur_sig.intensity + delta, 0, INTENSITY_LEVELS - 1)),
-                            tone=cur_sig.tone,
-                            raw_event=cur_sig.raw_event,
-                        ),
-                        txt,
-                    )
-                elif ev.key == K_t:
-                    cur_sig, txt, _, _ = self.hub.snapshot()
-                    t_idx = (TONE_NAMES.index(cur_sig.tone) + 1) % len(TONE_NAMES)
-                    self.hub.set_signature(
-                        JarvisStateSignature(
-                            mode=cur_sig.mode,
-                            domain=cur_sig.domain,
-                            pattern=cur_sig.pattern,
-                            intensity=cur_sig.intensity,
-                            tone=TONE_NAMES[t_idx],
-                            raw_event=cur_sig.raw_event,
-                        ),
-                        txt,
-                    )
-                elif ev.key in (K_EQUALS, K_KP_PLUS):
-                    self._apply_zoom_step(1.5)
-                elif ev.key in (K_MINUS, K_KP_MINUS):
-                    self._apply_zoom_step(-1.5)
-                elif ev.key == K_v:
-                    self.show_bloom = not self.show_bloom
-                elif ev.key == K_SPACE:
-                    self.auto_orbit = not self.auto_orbit
-                elif ev.key == K_h:
-                    self.show_hud = not self.show_hud
-                elif ev.key == K_r:
-                    self.cam_dist_target = DEFAULT_ZOOM_DIST
-                    self.cam_rot_x = 10.0
-                    self.cam_rot_y = 0.0
-                    self.cam_vel_x = 0.0
-                    self.cam_vel_y = 0.0
-                elif ev.key == K_q:
-                    self.quality_idx = (self.quality_idx + 1) % len(QUALITY_ORDER)
-                    self._load_quality(QUALITY_ORDER[self.quality_idx])
-                elif ev.key in (K_f, K_F11):
-                    self._toggle_fullscreen()
+                self.bloom.tex_id = None
             elif MOUSEWHEEL_EVENT is not None and ev.type == MOUSEWHEEL_EVENT:
                 self._apply_zoom_step(float(ev.y))
             elif ev.type == MOUSEBUTTONDOWN:
                 if ev.button == 1:
                     self.left_down = True
+                elif ev.button in (2, 3):
+                    self.right_down = True
                 elif MOUSEWHEEL_EVENT is None and ev.button == 4:
                     self._apply_zoom_step(1.0)
                 elif MOUSEWHEEL_EVENT is None and ev.button == 5:
@@ -2498,12 +3382,18 @@ class JarvisMovieEngine:
             elif ev.type == MOUSEBUTTONUP:
                 if ev.button == 1:
                     self.left_down = False
+                elif ev.button in (2, 3):
+                    self.right_down = False
             elif ev.type == MOUSEMOTION:
                 if self.left_down:
                     self.cam_vel_x = ev.rel[1] * 0.34
                     self.cam_vel_y = ev.rel[0] * 0.34
                     self.cam_rot_x = clamp(self.cam_rot_x + self.cam_vel_x, -85.0, 85.0)
                     self.cam_rot_y += self.cam_vel_y
+                elif self.right_down:
+                    pan_scale = max(0.0012, self.cam_dist * 0.00145)
+                    self.pan_x_target = clamp(self.pan_x_target + ev.rel[0] * pan_scale, -12.0, 12.0)
+                    self.pan_y_target = clamp(self.pan_y_target - ev.rel[1] * pan_scale, -12.0, 12.0)
         return True
 
     def _group_speed_and_scale(self, group: str) -> Tuple[float, float]:
@@ -2517,52 +3407,18 @@ class JarvisMovieEngine:
 
     def _render_nucleus_and_horizontal_glints(self, t: float, breath: float, voice_energy: float) -> None:
         """
-        Compact jewel-like transparent nucleus glow + crisp horizontal golden-white
-        data-streak glints matching frames 00:16, 00:20, 00:54, 00:56, and 01:02.
+        Hollow concentric iris center + crisp horizontal golden-white data-streak glints
+        matching frames 00:16, 00:20, 00:54, 00:56, and 01:02.
         """
         assert self.holo is not None
         right, up = compute_camera_basis(self.cam_rot_x, self.cam_rot_y)
         tr, tg, tb = self.physics.tone_r, self.physics.tone_g, self.physics.tone_b
         br = self.physics.core_brightness
-        core_fade = clamp((self.cam_dist - 0.30) / 2.20, 0.12, 1.0)
 
         glDisableClientState(GL_VERTEX_ARRAY)
         glDisableClientState(GL_COLOR_ARRAY)
         glEnable(GL_TEXTURE_2D)
 
-        # 1. Compact, crisp jewel-like nucleus glow (leaves the sphere transparent!)
-        glBindTexture(GL_TEXTURE_2D, self.nucleus_tex)
-        nuc_r = (0.72 + 0.16 * voice_energy + breath * 1.1) * self.physics.core_scale
-        glBegin(GL_QUADS)
-        draw_billboard(
-            (0.0, 0.0, 0.0),
-            right,
-            up,
-            nuc_r * 1.35,
-            nuc_r * 1.35,
-            (
-                clamp(1.0 * tr, 0.0, 1.0),
-                clamp(0.54 * tg, 0.0, 1.0),
-                clamp(0.04 * tb, 0.0, 1.0),
-                clamp(0.40 * br * core_fade, 0.0, 0.65),
-            ),
-        )
-        draw_billboard(
-            (0.0, 0.0, 0.0),
-            right,
-            up,
-            nuc_r * 0.56,
-            nuc_r * 0.56,
-            (
-                clamp(1.0 * tr, 0.0, 1.0),
-                clamp(0.92 * tg, 0.0, 1.0),
-                clamp(0.64 * tb, 0.0, 1.0),
-                clamp(0.76 * br * core_fade, 0.0, 0.94),
-            ),
-        )
-        glEnd()
-
-        # 2. Razor-sharp horizontal golden-white data-streak glints orbiting on the rings
         glBindTexture(GL_TEXTURE_2D, self.glint_tex)
         g_pos = self.holo.glint_pos
         g_sizes = self.holo.glint_sizes
@@ -2606,56 +3462,76 @@ class JarvisMovieEngine:
 
     def run(self) -> None:
         pygame.init()
-        pygame.font.init()
+        init_w, init_h = detect_screen_window_size(self._window_scale)
+        self.width, self.height = init_w, init_h
+        self._windowed_size = (init_w, init_h)
         pygame.display.set_mode((self.width, self.height), DOUBLEBUF | OPENGL | RESIZABLE)
-        pygame.display.set_caption("J.A.R.V.I.S. 3D — Avengers: Age of Ultron 4K Movie-Matched Edition")
+        pygame.display.set_caption("J.A.R.V.I.S. 3D v1.0")
 
         self._setup_gl()
-        self.hud = StarkHUDOverlay()
         self._load_quality(QUALITY_ORDER[self.quality_idx])
         self.hub.start()
 
         clock = pygame.time.Clock()
         sim_time = 0.0
-        print(f"[J.A.R.V.I.S. 3D] Ready ({TOTAL_COMPOSITIONAL_STATES:,} morphing states, deep zoom 0.06..38.0).")
+        print(
+            f"[J.A.R.V.I.S. v1.0] Window {self.width}x{self.height} | Watching {STATE_FILE} & UDP :{UDP_PORT}"
+        )
 
         try:
             running = True
             while running:
-                dt = min(clock.tick(TARGET_FPS) / 1000.0, 0.05)
-                sim_time += dt
+                dt_raw = min(clock.tick(TARGET_FPS) / 1000.0, 0.05)
 
                 running = self._handle_events()
                 if not running:
                     break
 
-                cam_k = 1.0 - math.exp(-9.0 * dt)
+                sig, _transcript, ext_audio, telem, ev_lr, ev_rs, ctrl = self.hub.snapshot()
+                if not self._apply_json_controls(ctrl):
+                    break
+
+                dt = 0.0 if self.paused else dt_raw
+                sim_time += dt
+
+                cam_k = 1.0 - math.exp(-9.0 * dt_raw)
                 self.cam_dist = math.exp(lerp(math.log(self.cam_dist), math.log(self.cam_dist_target), cam_k))
+                self.pan_x = lerp(self.pan_x, self.pan_x_target, cam_k)
+                self.pan_y = lerp(self.pan_y, self.pan_y_target, cam_k)
 
                 if not self.left_down:
                     self.cam_rot_x = clamp(self.cam_rot_x + self.cam_vel_x, -85.0, 85.0)
                     self.cam_rot_y += self.cam_vel_y
-                    damp = math.exp(-5.5 * dt)
+                    damp = math.exp(-5.5 * dt_raw)
                     self.cam_vel_x *= damp
                     self.cam_vel_y *= damp
-                    if self.auto_orbit:
-                        self.cam_rot_y += 6.2 * dt
+                    if self.auto_orbit and not self.paused:
+                        self.cam_rot_y += self.orbit_speed * dt
 
-                sig, transcript, ext_audio, cpu_pct = self.hub.snapshot()
                 target_phys = synthesize_behavior_physics(sig)
-                blend_behavior(self.physics, target_phys, dt)
+                t_light, t_ring = (
+                    apply_telemetry_to_physics(target_phys, telem, self.telemetry_strength)
+                    if self.telemetry_reactive
+                    else (1.0, 1.0)
+                )
+                ring_mult = (ctrl.ring_speed if ctrl.ring_speed is not None else ev_rs) * t_ring
+                light_mult = (ctrl.lightning_rate if ctrl.lightning_rate is not None else ev_lr) * t_light
+                target_phys.speed_rings *= clamp(ring_mult, 0.05, 5.0)
+                target_phys.speed_matrix *= clamp(0.5 + 0.5 * ring_mult, 0.05, 4.0)
+                target_phys.pulse_speed *= clamp(light_mult, 0.05, 4.0)
+                blend_behavior(self.physics, target_phys, dt_raw)
+
+                hover_x, hover_y, hover_z = self.life.update(sim_time, dt)
 
                 if ext_audio is not None:
                     voice_energy = ext_audio
                 elif sig.mode == "speaking":
-                    cadence = 0.50 + 0.34 * math.sin(sim_time * 10.5) + 0.16 * math.sin(sim_time * 24.0)
-                    voice_energy = clamp(self.physics.voice_amp * cadence, 0.0, 1.0)
+                    voice_energy = self.life.speech_envelope(sim_time, self.physics.voice_amp)
                 else:
-                    voice_energy = self.physics.voice_amp * (0.65 + 0.35 * math.sin(sim_time * 4.0))
+                    voice_energy = self.physics.voice_amp * (0.62 + 0.26 * math.sin(sim_time * 3.1) + 0.12 * math.sin(sim_time * 5.02))
 
-                breath = math.sin(sim_time * self.physics.breath_freq) * self.physics.breath_amp
+                breath = self.life.breath(sim_time, self.physics.breath_freq, self.physics.breath_amp)
                 bob_scale = clamp((self.cam_dist - 0.3) / 3.0, 0.15, 1.0)
-                float_bob = math.sin(sim_time * 1.15) * 0.10 * bob_scale
 
                 glClearColor(0.004, 0.003, 0.006, 1.0)
                 glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
@@ -2666,22 +3542,28 @@ class JarvisMovieEngine:
 
                 glMatrixMode(GL_MODELVIEW)
                 glLoadIdentity()
-                glTranslatef(0.0, float_bob, -self.cam_dist)
-                glRotatef(self.cam_rot_x, 1.0, 0.0, 0.0)
-                glRotatef(self.cam_rot_y, 0.0, 1.0, 0.0)
+                glTranslatef(
+                    self.pan_x + hover_x * bob_scale,
+                    self.pan_y + hover_y * bob_scale,
+                    -self.cam_dist + hover_z * bob_scale,
+                )
+                glRotatef(self.cam_rot_x + self.life.gaze_x * 0.45, 1.0, 0.0, 0.0)
+                glRotatef(self.cam_rot_y + self.life.gaze_y * 0.45, 0.0, 1.0, 0.0)
+                glRotatef(self.life.gaze_z * 0.35, 0.0, 0.0, 1.0)
 
                 assert self.holo is not None and self.pulses is not None and self.surges is not None
                 profile = QUALITY_PROFILES[QUALITY_ORDER[self.quality_idx]]
 
-                # 1. Compact transparent jewel-like nucleus + horizontal data-streak glints
+                # 1. Hollow iris glints
                 self._render_nucleus_and_horizontal_glints(sim_time, breath, voice_energy)
 
                 # 2. All 16 transparent movie-matched optical layers with real-time 3D morphing
                 for idx, layer in enumerate(self.holo.layers):
                     spd, grp_scale = self._group_speed_and_scale(layer.group)
-                    self.rot_y[idx] += layer.speed_y * spd * dt * 26.0
-                    self.rot_x[idx] += layer.speed_x * spd * dt * 26.0
-                    self.rot_z[idx] += layer.speed_z * spd * dt * 26.0
+                    cad = self.life.cadence
+                    self.rot_y[idx] += layer.speed_y * spd * cad * dt * 26.0
+                    self.rot_x[idx] += layer.speed_x * spd * cad * dt * 26.0
+                    self.rot_z[idx] += layer.speed_z * spd * cad * dt * 26.0
 
                     glPushMatrix()
                     twist = self.physics.shell_twist * (layer.shell_norm - 0.35)
@@ -2698,40 +3580,38 @@ class JarvisMovieEngine:
                     else:
                         glScalef(s * self.physics.morph_sx, s * self.physics.morph_sy, s * self.physics.morph_sz)
 
-                    layer.draw(allow_dual_pass=profile.dual_pass_glow)
+                    glow_mult, glow_dual = GLOW_LEVEL_PRESETS.get(self.glow_level, (0.42, True))
+                    layer.draw(
+                        allow_dual_pass=(profile.dual_pass_glow and self.show_bloom and glow_dual),
+                        glow_thickness=self.glow_thickness,
+                    )
                     glPopMatrix()
 
-                # 3. Live curved orbital comets, circuitry surges, ripples & 3-plane voice crown
+                # 3. Live curved orbital comets, radial lightning strikes, ripples & 3-plane voice crown
                 self.pulses.update(dt, self.physics, voice_energy)
-                self.surges.update(dt, self.physics, voice_energy)
+                self.surges.update(dt * clamp(light_mult, 0.0, 4.0), self.physics, voice_energy)
                 glPushMatrix()
                 glRotatef(self.physics.tilt_x, 1.0, 0.0, 0.0)
                 glRotatef(self.physics.tilt_z, 0.0, 0.0, 1.0)
                 glScalef(self.physics.morph_sx, self.physics.morph_sy, self.physics.morph_sz)
                 self.pulses.draw()
-                self.surges.draw()
+                self.surges.draw(self.physics)
                 draw_live_energy_ripples(sim_time, voice_energy, self.physics)
                 draw_voice_reactive_crown(sim_time, voice_energy, profile.eq_bars, self.physics)
                 draw_optical_scan_ring(sim_time, self.physics)
                 glPopMatrix()
 
-                # 4. Crisp cinema orange-gold screen-space optical bloom (before HUD)
+                # 4. Controlled cinema orange-gold optical bloom (settable OFF/LOW/MEDIUM/HIGH/ULTRA + thickness)
                 if self.show_bloom:
-                    bloom_str = clamp(0.78 + 0.32 * self.physics.core_brightness + 0.20 * voice_energy, 0.5, 1.30)
-                    self.bloom.apply(self.width, self.height, strength=bloom_str)
-
-                if self.show_hud and self.hud is not None:
-                    self.hud.draw(
-                        self.width,
-                        self.height,
-                        sig,
-                        transcript,
-                        cpu_pct,
-                        clock.get_fps(),
-                        profile.name,
-                        self.show_bloom and not self.bloom.failed,
-                        self.cam_dist,
-                    )
+                    glow_mult, _ = GLOW_LEVEL_PRESETS.get(self.glow_level, (0.42, True))
+                    if glow_mult > 0.01:
+                        dyn = clamp(0.85 + 0.20 * self.physics.core_brightness + 0.14 * voice_energy, 0.65, 1.25)
+                        self.bloom.apply(
+                            self.width,
+                            self.height,
+                            strength=glow_mult * dyn,
+                            thickness=self.glow_thickness,
+                        )
 
                 pygame.display.flip()
         finally:
@@ -2740,8 +3620,6 @@ class JarvisMovieEngine:
             if self.holo is not None:
                 for layer in self.holo.layers:
                     layer.release_vbo()
-            if self.hud is not None:
-                self.hud.release()
             pygame.quit()
 
 
