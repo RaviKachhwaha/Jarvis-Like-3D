@@ -28,6 +28,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -71,6 +72,7 @@ from OpenGL.GL import (
     GL_LESS,
     GL_LINEAR,
     GL_LINES,
+    GL_LINE_LOOP,
     GL_LINE_SMOOTH,
     GL_LINE_SMOOTH_HINT,
     GL_MODELVIEW,
@@ -169,12 +171,12 @@ DEFAULT_WINDOW_SCALE = 0.78
 
 # Non-blocking parallel streaming budgets
 PARALLEL_BATCH_SIZE = 20          # 10-30 files prepared in parallel per wave
-LOADER_WORKERS = 3                # Background worker threads for disk/media prep
-MAX_GPU_UPLOADS_PER_FRAME = 2     # Keeps frame time locked at 60 FPS
+LOADER_WORKERS = 4                # Background worker threads for disk/media prep
+MAX_GPU_UPLOADS_PER_FRAME = 4     # Fills cubes quickly while keeping frame time smooth
 MAX_ACTIVE_VIDEO_DECODERS = 4     # Nearest N video cubes run live preview simultaneously
-DEFAULT_MEDIA_CUBE_RATIO = 0.48   # 30%-50% of world cubes display real folder file previews
-MAX_MEDIA_DRAW_DIST = 26.0        # Draw textured file previews across surrounding megablocks
-MAX_MEDIA_DRAW_CUBES = 96         # Hard cap on per-frame immediate textured cubes (prevents i3 hang!)
+DEFAULT_MEDIA_CUBE_RATIO = 0.62   # High % of world cubes everywhere display real folder file previews
+MAX_MEDIA_DRAW_DIST = 82.0        # Full-range visibility so zooming out never hides files
+MAX_MEDIA_DRAW_CUBES = 220        # Frustum-culled forward-view cap (100% on-screen, smooth on i3)
 MAX_VIDEO_UPDATES_PER_TICK = 2    # Max video frame uploads per frame to keep UI responsive
 
 VIDEO_EXTS = {".mp4", ".avi", ".mkv", ".mov", ".webm", ".wmv", ".m4v", ".flv", ".mpg", ".mpeg", ".3gp"}
@@ -201,11 +203,11 @@ SKIP_FILENAMES = {
 # Color themes: (obsidian, primary_cyan, ice_highlight, warm_amber, atmospheric_bg)
 COLOR_THEMES: Dict[str, Tuple[Tuple[float, float, float], ...]] = {
     "stark_blue": (
-        (0.055, 0.135, 0.245),
-        (0.18, 0.78, 1.00),
-        (0.80, 0.97, 1.00),
-        (1.00, 0.62, 0.16),
-        (0.020, 0.058, 0.112),
+        (0.034, 0.088, 0.165),
+        (0.14, 0.72, 1.00),
+        (0.82, 0.96, 1.00),
+        (1.00, 0.60, 0.12),
+        (0.008, 0.024, 0.056),
     ),
     "ultron_ice": (
         (0.065, 0.165, 0.265),
@@ -252,6 +254,9 @@ GLOW_LEVEL_PRESETS: Dict[str, Tuple[float, float]] = {
     "ULTRA": (1.55, 1.45),
 }
 
+SMALL_CUBE_TEX = 128              # Fast low-res yet crisp & recognizable small-cube preview
+SMALL_CUBE_STRIP_H = 24           # Compact label strip height for 128x128 preview cubes
+
 DISPLAY_CUBE_GRIDS: Dict[int, Tuple[int, int]] = {
     1: (1, 1),
     2: (2, 1),
@@ -260,6 +265,11 @@ DISPLAY_CUBE_GRIDS: Dict[int, Tuple[int, int]] = {
     8: (4, 2),
     9: (3, 3),
     12: (4, 3),
+    15: (5, 3),
+    16: (4, 4),
+    18: (6, 3),
+    20: (5, 4),
+    24: (6, 4),
 }
 
 _UNIT_CUBE_CORNERS = np.array(
@@ -569,37 +579,62 @@ class HorizonBackdrop:
         soft_dome = np.exp(-((v - 0.5) ** 2) / 0.26)
 
         img = np.zeros((h, w, 3), dtype=np.float32)
-        img[:, :, :] = bg_v[None, None, :] * (0.95 + 0.90 * soft_dome[:, :, None])
-        img += teal_v[None, None, :] * (0.24 * horiz[:, :, None])
+        img[:, :, :] = bg_v[None, None, :] * (0.72 + 0.58 * soft_dome[:, :, None])
+        img += teal_v[None, None, :] * (0.115 * horiz[:, :, None])
 
         shafts = (
             0.5
             + 0.5 * np.sin(u * 2.0 * math.pi * 12.0 + 0.6)
             * np.sin(u * 2.0 * math.pi * 29.0 + 1.9)
         )
-        img += teal_v[None, None, :] * (0.11 * (shafts ** 2)[:, :, None] * horiz[:, :, None])
+        img += teal_v[None, None, :] * (0.065 * (shafts ** 2)[:, :, None] * horiz[:, :, None])
 
+        # Cinematic volumetric haze & deep atmospheric nebula layers (no blocky squares)
+        nebula = (
+            0.55
+            + 0.25 * np.sin(u * 2.0 * math.pi * 3.0 + np.cos(v * math.pi * 4.0) * 1.4)
+            + 0.20 * np.cos(u * 2.0 * math.pi * 7.0 - v * math.pi * 6.0)
+        )
+        nebula = np.clip(nebula, 0.0, 1.0) ** 2.4
+        img += teal_v[None, None, :] * (0.075 * nebula[:, :, None] * horiz[:, :, None])
+
+        # Distant warm amber J.A.R.V.I.S. core glow pockets dissolved in blue mist
         rng = np.random.default_rng(424242)
-        for _ in range(1450):
-            cx = int(rng.integers(0, w))
-            cy = int(clamp(rng.normal(h * 0.5, h * 0.21), 10, h - 11))
-            bw = int(rng.integers(2, 12))
-            bh = int(rng.integers(2, 12))
-            x0, x1 = max(0, cx - bw), min(w, cx + bw)
-            y0, y1 = max(0, cy - bh), min(h, cy + bh)
-            roll = rng.random()
-            if roll < 0.14:
-                col = amber_v * float(rng.uniform(0.22, 0.48))
-            elif roll < 0.44:
-                col = ice_v * float(rng.uniform(0.20, 0.42))
-            else:
-                col = teal_v * float(rng.uniform(0.14, 0.34))
-            img[y0:y1, x0:x1, :] = np.clip(img[y0:y1, x0:x1, :] + col[None, None, :], 0.0, 1.0)
+        for _ in range(18):
+            cx = float(rng.uniform(0.0, w))
+            cy = float(clamp(rng.normal(h * 0.5, h * 0.16), h * 0.2, h * 0.8))
+            rx = float(rng.uniform(28.0, 72.0))
+            ry = float(rng.uniform(18.0, 48.0))
+            x0, x1 = max(0, int(cx - rx * 2.2)), min(w, int(cx + rx * 2.2))
+            y0, y1 = max(0, int(cy - ry * 2.2)), min(h, int(cy + ry * 2.2))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            gx = (xx[y0:y1, x0:x1] - cx) / rx
+            gy = (yy[y0:y1, x0:x1] - cy) / ry
+            g = np.exp(-(gx * gx + gy * gy))
+            col = amber_v * float(rng.uniform(0.09, 0.18)) if rng.random() < 0.35 else ice_v * float(rng.uniform(0.07, 0.14))
+            img[y0:y1, x0:x1, :] = np.clip(img[y0:y1, x0:x1, :] + col[None, None, :] * g[:, :, None], 0.0, 1.0)
 
-        grid_x = (np.abs(((u * 96.0) % 1.0) - 0.5) > 0.475).astype(np.float32)
-        grid_y = (np.abs(((v * 48.0) % 1.0) - 0.5) > 0.475).astype(np.float32)
-        grid = np.clip(grid_x + grid_y, 0.0, 1.0) * (0.06 * soft_dome)
-        img = np.clip(img + teal_v[None, None, :] * grid[:, :, None], 0.0, 1.0)
+        # Ultra-fine optical dust & pinpoint distant data stars
+        for _ in range(1100):
+            px = int(rng.integers(0, w))
+            py = int(clamp(rng.normal(h * 0.5, h * 0.23), 2, h - 3))
+            roll = rng.random()
+            if roll < 0.15:
+                col = amber_v * float(rng.uniform(0.28, 0.62))
+            elif roll < 0.52:
+                col = ice_v * float(rng.uniform(0.24, 0.54))
+            else:
+                col = teal_v * float(rng.uniform(0.16, 0.38))
+            img[py, px, :] = np.clip(img[py, px, :] + col, 0.0, 1.0)
+            if roll > 0.72:
+                img[py - 1 : py + 2, px - 1 : px + 2, :] = np.clip(
+                    img[py - 1 : py + 2, px - 1 : px + 2, :] + (col * 0.30)[None, None, :], 0.0, 1.0
+                )
+
+        # Soft anamorphic horizon light-band (no flat sky-sphere grid)
+        band = np.exp(-((v - 0.5) ** 2) / 0.010)
+        img = np.clip(img + ice_v[None, None, :] * (0.042 * band[:, :, None]), 0.0, 1.0)
 
         tex = int(glGenTextures(1))
         glBindTexture(GL_TEXTURE_2D, tex)
@@ -720,16 +755,6 @@ class CyberspaceSector:
         media_slots_local: List[Tuple[float, float, float, float, float, float, int]] = []
 
         def _append_cube(cx: float, cy: float, cz: float, dx: float, dy: float, dz: float, tile_id: int) -> None:
-            # Register ~40% of medium/large architectural cubes everywhere as file-preview slots
-            min_dim = min(dx, dy, dz)
-            if min_dim >= 0.22:
-                slot_h = int.from_bytes(
-                    hashlib.blake2b(f"{cx:.2f}:{cy:.2f}:{cz:.2f}:slot".encode("utf-8"), digest_size=4).digest(),
-                    "little",
-                )
-                if (slot_h % 100) < int(DEFAULT_MEDIA_CUBE_RATIO * 100):
-                    media_slots_local.append((cx, cy, cz, dx, dy, dz, slot_h))
-                    return  # Rendered cleanly with live folder file texture instead of atlas
             center = np.array([cx, cy, cz], dtype=np.float32)
             dims = np.array([dx, dy, dz], dtype=np.float32)
             corners = (_UNIT_CUBE_CORNERS * dims[np.newaxis, :] + center[np.newaxis, :]).astype(np.float32)
@@ -1039,7 +1064,63 @@ class CyberspaceWorld:
         glPointSize(2.8)
         for ch in self.chunks.values():
             ch.draw_dust_and_pulses(now_t)
+        self._draw_energy_streams(cam_x, cam_y, cam_z, now_t)
         glDepthMask(True)
+
+    def _draw_energy_streams(self, cam_x: float, cam_y: float, cam_z: float, now_t: float) -> None:
+        """High-speed 3D optical data filaments racing through the metallic canyons around the camera."""
+        _, teal, ice, amber, _ = COLOR_THEMES.get(self.theme, COLOR_THEMES["stark_blue"])
+        n = 44
+        verts = np.empty((n * 2, 3), dtype=np.float32)
+        cols = np.empty((n * 2, 4), dtype=np.float32)
+        span = 46.0
+        for i in range(n):
+            axis = i % 3
+            s1 = math.sin(i * 12.9898) * 43758.5453
+            s2 = math.sin(i * 78.233 + 1.7) * 43758.5453
+            s3 = math.sin(i * 39.346 + 4.1) * 43758.5453
+            u1 = (s1 - math.floor(s1)) * 2.0 - 1.0
+            u2 = (s2 - math.floor(s2)) * 2.0 - 1.0
+            u3 = s3 - math.floor(s3)
+            # Keep streaks outside the immediate camera eye zone
+            off1 = u1 * 18.0 + (2.0 if u1 >= 0.0 else -2.0)
+            off2 = u2 * 14.0 + (1.8 if u2 >= 0.0 else -1.8)
+            speed = 11.0 + (i % 7) * 3.4
+            direction = 1.0 if (i % 2 == 0) else -1.0
+            pos_along = (((now_t * speed * direction + u3 * span) % span) - span * 0.5)
+            streak_len = 2.4 + (i % 5) * 0.85
+
+            if axis == 0:
+                p0 = (cam_x + pos_along, cam_y + off1, cam_z + off2)
+                p1 = (cam_x + pos_along - streak_len * direction, cam_y + off1, cam_z + off2)
+            elif axis == 1:
+                p0 = (cam_x + off1, cam_y + pos_along, cam_z + off2)
+                p1 = (cam_x + off1, cam_y + pos_along - streak_len * direction, cam_z + off2)
+            else:
+                p0 = (cam_x + off1, cam_y + off2, cam_z + pos_along)
+                p1 = (cam_x + off1, cam_y + off2, cam_z + pos_along - streak_len * direction)
+
+            verts[i * 2] = p0
+            verts[i * 2 + 1] = p1
+            if i % 6 == 0:
+                c_head = (amber[0], amber[1], amber[2], 0.88)
+                c_tail = (amber[0], amber[1], amber[2], 0.0)
+            elif i % 3 == 0:
+                c_head = (ice[0], ice[1], ice[2], 0.80)
+                c_tail = (teal[0], teal[1], teal[2], 0.0)
+            else:
+                c_head = (teal[0], teal[1], teal[2], 0.72)
+                c_tail = (teal[0], teal[1], teal[2], 0.0)
+            cols[i * 2] = c_head
+            cols[i * 2 + 1] = c_tail
+
+        glBindBuffer(GL_ARRAY_BUFFER, 0)
+        glLineWidth(1.6)
+        glEnableClientState(GL_VERTEX_ARRAY)
+        glEnableClientState(GL_COLOR_ARRAY)
+        glVertexPointer(3, GL_FLOAT, 0, verts)
+        glColorPointer(4, GL_FLOAT, 0, cols)
+        glDrawArrays(GL_LINES, 0, n * 2)
 
 
 class AudioTrackPlayer:
@@ -1232,6 +1313,8 @@ class PreparedFileCubeData:
     size_str: str
     pos: Tuple[float, float, float]
     yaw: float
+    cube_size: float = 1.05
+    date_label: str = ""
     video_valid: bool = False
     thumb_rgb: Optional[np.ndarray] = None
     preview_lines: List[str] = field(default_factory=list)
@@ -1241,8 +1324,12 @@ def _prepare_file_cube_worker(
     generation: int,
     idx: int,
     fpath: str,
-    tex_w: int = 256,
-    tex_h: int = 256,
+    pos_override: Optional[Tuple[float, float, float]] = None,
+    yaw_override: Optional[float] = None,
+    cube_size: float = 1.05,
+    date_label: str = "",
+    tex_w: int = SMALL_CUBE_TEX,
+    tex_h: int = SMALL_CUBE_TEX,
 ) -> PreparedFileCubeData:
     """Runs inside ThreadPoolExecutor workers (10-30 files in parallel, never touches main thread)."""
     filename = os.path.basename(fpath)
@@ -1271,12 +1358,15 @@ def _prepare_file_cube_worker(
     except OSError:
         size_str = ""
 
-    side = -1.0 if (idx % 2 == 0) else 1.0
-    row_i = idx // 2
-    y_off = ((row_i % 3) - 1) * 0.58 + (0.14 if side > 0 else -0.14)
-    x_off = side * 1.18
-    z_off = -2.6 - row_i * 1.65
-    yaw = 24.0 if side < 0 else -24.0
+    if pos_override is not None:
+        x_off, y_off, z_off = pos_override
+    else:
+        ang = idx * 2.399963229728653
+        rad = 3.6 + (idx // 10) * 2.2
+        x_off = math.cos(ang) * rad
+        y_off = 0.0
+        z_off = math.sin(ang) * rad
+    yaw = yaw_override if yaw_override is not None else 0.0
 
     data = PreparedFileCubeData(
         generation=generation,
@@ -1288,9 +1378,11 @@ def _prepare_file_cube_worker(
         size_str=size_str,
         pos=(x_off, y_off, z_off),
         yaw=yaw,
+        cube_size=cube_size,
+        date_label=date_label,
     )
 
-    vh = tex_h - 42
+    vh = tex_h - SMALL_CUBE_STRIP_H
     if kind == "video":
         data.video_valid = is_readable_video_file(fpath)
         if data.video_valid and HAS_CV2 and cv2 is not None:
@@ -1369,21 +1461,23 @@ class FolderFileCube:
     """Single clickable 3D cube representing one file from the watched folder."""
 
     def __init__(self, prep: PreparedFileCubeData, size: float = 0.90) -> None:
+        self.index: int = prep.index
         self.file_path = prep.file_path
         self.filename = prep.filename
         self.ext = prep.ext
         self.kind = prep.kind
         self.size_str = prep.size_str
         self.pos = prep.pos
-        self.size = size
+        self.size = prep.cube_size if prep.cube_size > 0 else size
         self.yaw = prep.yaw
+        self.date_label = prep.date_label
         self.video_valid = prep.video_valid
         self._preview_lines = prep.preview_lines
         self._thumb_rgb = prep.thumb_rgb
 
         self.tex_id: Optional[int] = None
-        self.tex_w = 256
-        self.tex_h = 256
+        self.tex_w = SMALL_CUBE_TEX
+        self.tex_h = SMALL_CUBE_TEX
         self._cap: Any = None
         self._last_vid_ts: float = 0.0
         self._preview_interval: float = 1.0 / 12.0
@@ -1393,19 +1487,20 @@ class FolderFileCube:
         self._spawn_t: float = 0.0
 
     def _build_label_strip(self, tag: str, accent_rgb: Tuple[int, int, int]) -> np.ndarray:
-        surf = pygame.Surface((self.tex_w, 42))
-        surf.fill((8, 18, 30))
+        sh = SMALL_CUBE_STRIP_H
+        surf = pygame.Surface((self.tex_w, sh))
+        surf.fill((7, 15, 26))
         try:
-            pygame.draw.line(surf, accent_rgb, (0, 0), (self.tex_w, 0), 2)
-            f_tag = pygame.font.SysFont("consolas", 12, bold=True)
-            f_name = pygame.font.SysFont("consolas", 13, bold=True)
-            surf.blit(f_tag.render(tag, True, accent_rgb), (8, 5))
-            short_name = self.filename if len(self.filename) <= 26 else (self.filename[:23] + "...")
-            surf.blit(f_name.render(short_name, True, (226, 246, 255)), (8, 21))
+            pygame.draw.line(surf, accent_rgb, (0, 0), (self.tex_w, 0), 1)
+            f_tag = pygame.font.SysFont("consolas", 9, bold=True)
+            f_name = pygame.font.SysFont("consolas", 10, bold=True)
+            surf.blit(f_tag.render(tag[:18], True, accent_rgb), (4, 2))
+            short_name = self.filename if len(self.filename) <= 18 else (self.filename[:15] + "...")
+            surf.blit(f_name.render(short_name, True, (226, 246, 255)), (4, 12))
         except Exception:
             pass
         raw = pygame.image.tostring(surf, "RGB", False)
-        return np.frombuffer(raw, dtype=np.uint8).reshape((42, self.tex_w, 3)).copy()
+        return np.frombuffer(raw, dtype=np.uint8).reshape((sh, self.tex_w, 3)).copy()
 
     def _ensure_tex(self) -> None:
         if self.tex_id is None:
@@ -1447,7 +1542,7 @@ class FolderFileCube:
                 self._cap = None
 
     def _build_initial_card(self) -> np.ndarray:
-        vh = self.tex_h - 42
+        vh = self.tex_h - SMALL_CUBE_STRIP_H
         if self.kind == "video":
             self._label_strip = self._build_label_strip("VIDEO  [CLICK FOR SCREEN]", (72, 224, 255))
             if self._thumb_rgb is not None:
@@ -1491,40 +1586,40 @@ class FolderFileCube:
         }
         accent = accent_map.get(self.kind, (140, 210, 255))
         try:
-            pygame.draw.rect(surf, accent, (4, 4, self.tex_w - 8, self.tex_h - 8), 2)
-            f_hdr = pygame.font.SysFont("consolas", 15, bold=True)
-            f_body = pygame.font.SysFont("consolas", 12)
+            pygame.draw.rect(surf, accent, (2, 2, self.tex_w - 4, self.tex_h - 4), 1)
+            f_hdr = pygame.font.SysFont("consolas", 11, bold=True)
+            f_body = pygame.font.SysFont("consolas", 9)
             if self.kind == "other":
                 # Unknown format: clean cube showing ONLY the filename
                 name = self.filename
-                chunks = [name[i : i + 20] for i in range(0, min(len(name), 80), 20)] or ["FILE"]
-                y0 = max(36, (self.tex_h - len(chunks) * 24) // 2)
+                chunks = [name[i : i + 16] for i in range(0, min(len(name), 64), 16)] or ["FILE"]
+                y0 = max(16, (self.tex_h - len(chunks) * 15) // 2)
                 for ch in chunks:
                     ts = f_hdr.render(ch, True, (226, 246, 255))
                     tw = max(0, (self.tex_w - ts.get_width()) // 2)
                     surf.blit(ts, (tw, y0))
-                    y0 += 24
+                    y0 += 15
             else:
                 ext_label = self.ext[1:].upper() if self.ext else self.kind.upper()
-                surf.blit(f_hdr.render(f"{ext_label}  |  {self.size_str}", True, accent), (14, 14))
-                pygame.draw.line(surf, accent, (12, 36), (self.tex_w - 12, 36), 1)
-                short_name = self.filename if len(self.filename) <= 24 else (self.filename[:21] + "...")
-                surf.blit(f_hdr.render(short_name, True, (236, 248, 255)), (14, 44))
+                surf.blit(f_hdr.render(f"{ext_label} {self.size_str}"[:18], True, accent), (6, 6))
+                pygame.draw.line(surf, accent, (6, 20), (self.tex_w - 6, 20), 1)
+                short_name = self.filename if len(self.filename) <= 17 else (self.filename[:14] + "...")
+                surf.blit(f_hdr.render(short_name, True, (236, 248, 255)), (6, 24))
 
                 if self.kind in ("text", "pdf", "exe", "audio", "office", "archive"):
                     lines = self._preview_lines or [f"{ext_label} FILE"]
                 elif self.kind == "video":
                     if not self.video_valid:
-                        lines = ["VIDEO FILE", "", "Incomplete / corrupt MP4", "(missing moov atom)"]
+                        lines = ["VIDEO FILE", "Incomplete MP4"]
                     else:
-                        lines = ["VIDEO NODE", "", "Click cube to attach", "4-12 cubes & play audio"]
+                        lines = ["VIDEO NODE", "Click to expand", "4-24 cubes"]
                 else:
-                    lines = [self.filename[:26]]
+                    lines = [self.filename[:18]]
 
-                y = 74
-                for ln in lines:
-                    surf.blit(f_body.render(str(ln)[:29], True, (186, 228, 250)), (14, y))
-                    y += 17
+                y = 40
+                for ln in lines[:6]:
+                    surf.blit(f_body.render(str(ln)[:20], True, (186, 228, 250)), (6, y))
+                    y += 12
         except Exception:
             pass
         raw = pygame.image.tostring(surf, "RGB", False)
@@ -1548,7 +1643,7 @@ class FolderFileCube:
                     self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
                     ok, frame = self._cap.read()
                 if ok and frame is not None:
-                    vh = self.tex_h - 42
+                    vh = self.tex_h - SMALL_CUBE_STRIP_H
                     resized = cv2.resize(frame, (self.tex_w, vh), interpolation=cv2.INTER_AREA)
                     rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
                     canvas = np.empty((self.tex_h, self.tex_w, 3), dtype=np.uint8)
@@ -1589,37 +1684,40 @@ class FolderFileCube:
         glEnable(GL_TEXTURE_2D)
         glBindTexture(GL_TEXTURE_2D, self.tex_id)
 
-        tint = (1.18 if hovered else 0.96) * shade
-        glColor4f(tint, tint, tint, 1.0)
-
+        tint = (1.20 if hovered else 0.98) * shade
+        # Directional cinema key-light shading matching brushed obsidian-chrome architecture
         glBegin(GL_QUADS)
+        glColor4f(0.95 * tint, 0.98 * tint, 1.04 * tint, 1.0)
         glTexCoord2f(0.0, 1.0); glVertex3f(-h, -h, +h)
         glTexCoord2f(1.0, 1.0); glVertex3f(+h, -h, +h)
         glTexCoord2f(1.0, 0.0); glVertex3f(+h, +h, +h)
         glTexCoord2f(0.0, 0.0); glVertex3f(-h, +h, +h)
 
+        glColor4f(0.66 * tint, 0.74 * tint, 0.86 * tint, 1.0)
         glTexCoord2f(0.0, 1.0); glVertex3f(+h, -h, -h)
         glTexCoord2f(1.0, 1.0); glVertex3f(-h, -h, -h)
         glTexCoord2f(1.0, 0.0); glVertex3f(-h, +h, -h)
         glTexCoord2f(0.0, 0.0); glVertex3f(+h, +h, -h)
 
+        glColor4f(0.84 * tint, 0.90 * tint, 1.00 * tint, 1.0)
         glTexCoord2f(0.0, 1.0); glVertex3f(+h, -h, +h)
         glTexCoord2f(1.0, 1.0); glVertex3f(+h, -h, -h)
         glTexCoord2f(1.0, 0.0); glVertex3f(+h, +h, -h)
         glTexCoord2f(0.0, 0.0); glVertex3f(+h, +h, +h)
 
+        glColor4f(0.70 * tint, 0.78 * tint, 0.90 * tint, 1.0)
         glTexCoord2f(0.0, 1.0); glVertex3f(-h, -h, -h)
         glTexCoord2f(1.0, 1.0); glVertex3f(-h, -h, +h)
         glTexCoord2f(1.0, 0.0); glVertex3f(-h, +h, +h)
         glTexCoord2f(0.0, 0.0); glVertex3f(-h, +h, -h)
 
-        glColor4f(0.85 * tint, 0.92 * tint, 1.0 * tint, 1.0)
+        glColor4f(1.02 * tint, 1.08 * tint, 1.18 * tint, 1.0)
         glTexCoord2f(0.0, 1.0); glVertex3f(-h, +h, +h)
         glTexCoord2f(1.0, 1.0); glVertex3f(+h, +h, +h)
         glTexCoord2f(1.0, 0.0); glVertex3f(+h, +h, -h)
         glTexCoord2f(0.0, 0.0); glVertex3f(-h, +h, -h)
 
-        glColor4f(0.55 * tint, 0.65 * tint, 0.78 * tint, 1.0)
+        glColor4f(0.42 * tint, 0.52 * tint, 0.68 * tint, 1.0)
         glTexCoord2f(0.0, 1.0); glVertex3f(-h, -h, -h)
         glTexCoord2f(1.0, 1.0); glVertex3f(+h, -h, -h)
         glTexCoord2f(1.0, 0.0); glVertex3f(+h, -h, +h)
@@ -1736,6 +1834,9 @@ class FolderCubeGallery:
         self.batch_size = int(clamp(batch_size, 1, 30))
         self.cubes: List[FolderFileCube] = []
         self._cubes_by_path: Dict[str, FolderFileCube] = {}
+        self._cubes_by_file_idx: Dict[int, FolderFileCube] = {}
+        self._date_tiers_y: List[Tuple[str, float]] = []
+        self._date_grouping_mode: str = "month" 
         self._ready_queue: "queue.Queue[PreparedFileCubeData]" = queue.Queue()
         self._executor = ThreadPoolExecutor(max_workers=LOADER_WORKERS, thread_name_prefix="jarvis_loader")
         self._stop = threading.Event()
@@ -1763,6 +1864,7 @@ class FolderCubeGallery:
                 self.folder_path = p
                 self._known_paths.clear()
                 self._next_slot_idx = 0
+                self._date_tiers_y.clear()
             self._drain_queue()
             self.release_cubes()
 
@@ -1790,15 +1892,44 @@ class FolderCubeGallery:
                                 entries.append(entry.path)
                     entries.sort(key=lambda s: os.path.basename(s).lower())
 
-                    new_files: List[Tuple[int, str]] = []
+                    # Space-wise 360-degree placement: front (-Z), left (-X), right (+X), back (+Z), and diagonals
+                    # Every file gets ONE unique 3D cube (zero duplicates, no date-height stacking)
+                    sector_angles = [
+                        -math.pi * 0.50,  # Front center-ish
+                        -math.pi * 0.36,  # Front-right
+                        -math.pi * 0.64,  # Front-left
+                        0.0,              # Right
+                        math.pi,          # Left
+                        math.pi * 0.50,   # Back
+                        math.pi * 0.25,   # Back-right
+                        math.pi * 0.75,   # Back-left
+                        -math.pi * 0.20,  # Wide right-front
+                        -math.pi * 0.80,  # Wide left-front
+                    ]
+                    y_levels = [0.0, 1.35, -1.35, 2.55, -2.55]
+
+                    new_files: List[Tuple[int, str, Tuple[float, float, float], float, str]] = []
                     with self._gen_lock:
                         if gen != self._generation:
                             continue
+                        self._date_tiers_y.clear()
                         for fpath in entries:
                             if fpath not in self._known_paths:
                                 self._known_paths.add(fpath)
-                                new_files.append((self._next_slot_idx, fpath))
+                                idx = self._next_slot_idx
                                 self._next_slot_idx += 1
+                                ring = idx // len(sector_angles)
+                                sec_i = idx % len(sector_angles)
+                                base_ang = sector_angles[sec_i]
+                                # Slight deterministic angular jitter per ring so cubes sit organically in 3D space
+                                jitter_ang = (((idx * 29) % 100) / 100.0 - 0.5) * 0.22 + (ring * 0.17)
+                                ang = base_ang + jitter_ang
+                                rad = 3.35 + ring * 2.35 + (((idx * 43) % 100) / 100.0) * 0.75
+                                px = math.cos(ang) * rad
+                                pz = math.sin(ang) * rad
+                                py = y_levels[(idx + ring) % len(y_levels)] + (((idx * 17) % 100) / 100.0 - 0.5) * 0.55
+                                csize = 0.96 + ((idx * 19) % 10) * 0.032
+                                new_files.append((idx, fpath, (px, py, pz), csize, ""))
 
                     # Prepare newly discovered files in parallel batches of 10-30
                     for i in range(0, len(new_files), self.batch_size):
@@ -1809,8 +1940,17 @@ class FolderCubeGallery:
                                 break
                         batch = new_files[i : i + self.batch_size]
                         futures = [
-                            self._executor.submit(_prepare_file_cube_worker, gen, idx, fp)
-                            for idx, fp in batch
+                            self._executor.submit(
+                                _prepare_file_cube_worker,
+                                gen,
+                                idx,
+                                fp,
+                                pos3,
+                                0.0,
+                                csize,
+                                bkey,
+                            )
+                            for idx, fp, pos3, csize, bkey in batch
                         ]
                         for fut in futures:
                             if self._stop.is_set():
@@ -1843,19 +1983,7 @@ class FolderCubeGallery:
         vids = [c for c in self.cubes if c.kind == "video" and c.video_valid and not c._paused_for_expand]
         if not vids:
             return
-        n_files = len(self.cubes)
-        if world is not None and world.chunks and n_files > 0:
-            # Score each video file by the nearest world media_slot mapped to it
-            best_d2: Dict[int, float] = {}
-            for ch in world.chunks.values():
-                for sx, sy, sz, _, _, _, sh in ch.media_slots:
-                    fi = sh % n_files
-                    d2 = (sx - cam_x) ** 2 + (sy - cam_y) ** 2 + (sz - cam_z) ** 2
-                    if fi not in best_d2 or d2 < best_d2[fi]:
-                        best_d2[fi] = d2
-            vids.sort(key=lambda c: best_d2.get(self.cubes.index(c), 1e9))
-        else:
-            vids.sort(key=lambda c: (c.pos[0] - cam_x) ** 2 + (c.pos[1] - cam_y) ** 2 + (c.pos[2] - cam_z) ** 2)
+        vids.sort(key=lambda c: (c.pos[0] - cam_x) ** 2 + (c.pos[1] - cam_y) ** 2 + (c.pos[2] - cam_z) ** 2)
         active_set = set(id(c) for c in vids[:MAX_ACTIVE_VIDEO_DECODERS])
         for c in vids:
             c.set_live_decoder(id(c) in active_set)
@@ -1878,6 +2006,7 @@ class FolderCubeGallery:
             cube.upload_initial_texture()
             self.cubes.append(cube)
             self._cubes_by_path[prep.file_path] = cube
+            self._cubes_by_file_idx[prep.index] = cube
             uploaded += 1
 
         if uploaded > 0 or (now_t - self._last_proximity_ts >= 0.75):
@@ -1900,24 +2029,8 @@ class FolderCubeGallery:
     def pick(self, ray_o: np.ndarray, ray_d: np.ndarray, world: Optional[CyberspaceWorld] = None) -> Optional[FolderFileCube]:
         if not self.cubes:
             return None
-        n_files = len(self.cubes)
-        if world is not None and world.chunks:
-            best_t = 1e9
-            best_cube: Optional[FolderFileCube] = None
-            cached_slots = getattr(self, "_visible_slots", None)
-            slot_iter = (
-                [(s[1], s[2], s[3], s[4], s[5], s[6], s[7]) for s in cached_slots]
-                if cached_slots is not None
-                else [slot for ch in world.chunks.values() for slot in ch.media_slots]
-            )
-            for sx, sy, sz, dx, dy, dz, sh in slot_iter:
-                    t = FolderFileCube.ray_intersect_box(ray_o, ray_d, (sx, sy, sz), (dx, dy, dz))
-                    if t is not None and t < best_t:
-                        best_t = t
-                        best_cube = self.cubes[sh % n_files]
-            return best_cube
         best_t = 1e9
-        best_cube = None
+        best_cube: Optional[FolderFileCube] = None
         for c in self.cubes:
             t = c.ray_intersect(ray_o, ray_d)
             if t is not None and t < best_t:
@@ -1928,27 +2041,6 @@ class FolderCubeGallery:
     def update_hover(self, ray_o: np.ndarray, ray_d: np.ndarray, world: Optional[CyberspaceWorld] = None) -> None:
         if not self.cubes:
             self.hovered_index = -1
-            self.hovered_slot_key = -1
-            return
-        n_files = len(self.cubes)
-        if world is not None and world.chunks:
-            best_t = 1e9
-            best_idx = -1
-            best_sh = -1
-            cached_slots = getattr(self, "_visible_slots", None)
-            slot_iter = (
-                [(s[1], s[2], s[3], s[4], s[5], s[6], s[7]) for s in cached_slots]
-                if cached_slots is not None
-                else [slot for ch in world.chunks.values() for slot in ch.media_slots]
-            )
-            for sx, sy, sz, dx, dy, dz, sh in slot_iter:
-                    t = FolderFileCube.ray_intersect_box(ray_o, ray_d, (sx, sy, sz), (dx, dy, dz))
-                    if t is not None and t < best_t:
-                        best_t = t
-                        best_idx = sh % n_files
-                        best_sh = sh
-            self.hovered_index = best_idx
-            self.hovered_slot_key = best_sh
             return
         best_t = 1e9
         best_idx = -1
@@ -1958,7 +2050,27 @@ class FolderCubeGallery:
                 best_t = t
                 best_idx = i
         self.hovered_index = best_idx
-        self.hovered_slot_key = -1
+
+    def _draw_date_tier_rings(self, glow_mul: float) -> None:
+        if not self._date_tiers_y:
+            return
+        glEnable(GL_BLEND)
+        glDepthMask(False)
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE)
+        glDisable(GL_TEXTURE_2D)
+        glDisableClientState(GL_COLOR_ARRAY)
+        glLineWidth(1.0)
+        segs = 48
+        alpha = clamp(0.11 * glow_mul, 0.04, 0.22)
+        glColor4f(0.16, 0.78, 1.0, alpha)
+        for _, y_tier in self._date_tiers_y:
+            glBegin(GL_LINE_LOOP)
+            for s in range(segs):
+                a = (s / float(segs)) * 2.0 * math.pi
+                glVertex3f(math.cos(a) * 3.25, y_tier, math.sin(a) * 3.25)
+            glEnd()
+        glEnableClientState(GL_COLOR_ARRAY)
+        glDepthMask(True)
 
     def draw(
         self,
@@ -1967,44 +2079,58 @@ class FolderCubeGallery:
         cam_x: float = 0.0,
         cam_y: float = 0.0,
         cam_z: float = 0.0,
+        rot_x: float = 0.0,
+        rot_y: float = 0.0,
     ) -> None:
         if not self.cubes:
             return
-        n_files = len(self.cubes)
-        if world is not None and world.chunks:
-            now_t = time.monotonic()
-            cached = getattr(self, "_visible_slots", None)
-            last_ts = getattr(self, "_visible_slots_ts", 0.0)
-            last_cam = getattr(self, "_visible_slots_cam", (9999.0, 9999.0, 9999.0))
-            moved2 = (cam_x - last_cam[0]) ** 2 + (cam_y - last_cam[1]) ** 2 + (cam_z - last_cam[2]) ** 2
-            if cached is None or (now_t - last_ts) >= 0.25 or moved2 >= 2.25:
-                max_d2 = MAX_MEDIA_DRAW_DIST * MAX_MEDIA_DRAW_DIST
-                near: List[Tuple[float, float, float, float, float, float, float, int]] = []
-                for ch in world.chunks.values():
-                    for sx, sy, sz, dx, dy, dz, sh in ch.media_slots:
-                        d2 = (sx - cam_x) ** 2 + (sy - cam_y) ** 2 + (sz - cam_z) ** 2
-                        if d2 <= max_d2:
-                            near.append((d2, sx, sy, sz, dx, dy, dz, sh))
-                near.sort(key=lambda item: item[0])
-                cached = near[:MAX_MEDIA_DRAW_CUBES]
-                self._visible_slots = cached
-                self._visible_slots_ts = now_t
-                self._visible_slots_cam = (cam_x, cam_y, cam_z)
 
-            hov_sh = getattr(self, "hovered_slot_key", -1)
-            for d2, sx, sy, sz, dx, dy, dz, sh in cached:
-                cube = self.cubes[sh % n_files]
-                shade = clamp(1.06 - (math.sqrt(d2) / MAX_MEDIA_DRAW_DIST) * 0.42, 0.56, 1.08)
-                cube.draw_at(sx, sy, sz, dx, dy, dz, hovered=(sh == hov_sh), glow_mul=glow_mul, shade=shade)
-            return
+        rx = math.radians(rot_x)
+        ry = math.radians(rot_y)
+        fx = math.sin(ry) * math.cos(rx)
+        fy = -math.sin(rx)
+        fz = -math.cos(ry) * math.cos(rx)
+        max_d2 = MAX_MEDIA_DRAW_DIST * MAX_MEDIA_DRAW_DIST
+
+        visible: List[Tuple[float, int, FolderFileCube]] = []
         for i, c in enumerate(self.cubes):
-            c.draw(hovered=(i == self.hovered_index), glow_mul=glow_mul)
+            vx = c.pos[0] - cam_x
+            vy = c.pos[1] - cam_y
+            vz = c.pos[2] - cam_z
+            d2 = vx * vx + vy * vy + vz * vz
+            if d2 > max_d2:
+                continue
+            if d2 > 16.0:
+                dot = vx * fx + vy * fy + vz * fz
+                if dot <= 0.0 or (dot * dot) < (0.05 * d2):
+                    continue
+            visible.append((d2, i, c))
+
+        if len(visible) > MAX_MEDIA_DRAW_CUBES:
+            visible.sort(key=lambda item: item[0])
+            visible = visible[:MAX_MEDIA_DRAW_CUBES]
+
+        for d2, i, c in visible:
+            shade = clamp(1.08 - (math.sqrt(d2) / MAX_MEDIA_DRAW_DIST) * 0.42, 0.58, 1.08)
+            c.draw_at(
+                c.pos[0],
+                c.pos[1],
+                c.pos[2],
+                c.size,
+                c.size,
+                c.size,
+                hovered=(i == self.hovered_index),
+                glow_mul=glow_mul,
+                shade=shade,
+            )
 
     def release_cubes(self) -> None:
         for c in self.cubes:
             c.release()
         self.cubes.clear()
         self._cubes_by_path.clear()
+        self._cubes_by_file_idx.clear()
+        self._date_tiers_y.clear()
         self.hovered_index = -1
 
     def release(self) -> None:
@@ -2065,7 +2191,7 @@ class HoloCubeDisplay:
             self._cap = None
 
     def set_cube_count(self, n: int) -> None:
-        ni = int(clamp(n, 1, 12))
+        ni = int(clamp(n, 1, 24))
         self.cube_count = min(DISPLAY_CUBE_GRIDS.keys(), key=lambda k: abs(k - ni))
 
     def place_in_front_of(self, cam_x: float, cam_y: float, cam_z: float, rot_x: float, rot_y: float, dist: float = 3.0) -> None:
@@ -2088,7 +2214,7 @@ class HoloCubeDisplay:
         self._close_video()
         self.mode = "video"
         self.media_path = path.strip()
-        target_c = int(clamp(cubes if cubes is not None else 8, 4, 12))
+        target_c = int(clamp(cubes if cubes is not None else 12, 4, 24))
         self.set_cube_count(target_c)
         self._materialize = 0.0
         if HAS_CV2 and cv2 is not None and is_readable_video_file(self.media_path):
@@ -2267,8 +2393,8 @@ class HoloCubeDisplay:
     def ray_hits_screen(self, ray_o: np.ndarray, ray_d: np.ndarray) -> bool:
         if self.mode == "none":
             return False
-        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (4, 2))
-        unit = (0.72 if self.cube_count >= 4 else 1.25) * self.scale
+        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (4, 3))
+        unit = (min(2.85 / max(1, cols), 1.80 / max(1, rows)) if self.cube_count >= 4 else 1.25) * self.scale
         half_w = (cols * unit) * 0.55
         half_h = (rows * unit) * 0.55
         center = np.array(self.anchor_pos, dtype=np.float64)
@@ -2286,12 +2412,12 @@ class HoloCubeDisplay:
         self._materialize = min(1.0, self._materialize + 0.085)
         self._update_texture(now_t, cpu_pct)
 
-        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (4, 2))
-        unit = (0.72 if self.cube_count >= 4 else 1.25) * self.scale
+        cols, rows = DISPLAY_CUBE_GRIDS.get(self.cube_count, (4, 3))
+        unit = (min(2.85 / max(1, cols), 1.80 / max(1, rows)) if self.cube_count >= 4 else 1.25) * self.scale
         total_w = cols * unit
         total_h = rows * unit
         depth = 0.24 * self.scale
-        gap = 0.018 * self.scale
+        gap = 0.0045 * self.scale
         ease = 1.0 - (1.0 - self._materialize) ** 3
         spread = (1.0 - ease) * 1.45
 
@@ -2426,10 +2552,12 @@ class AnamorphicBloom:
                 (6.0 * t, 0.0, a_base * 0.68, (0.72, 0.92, 1.0)),
                 (-16.0 * t, 0.0, a_base * 0.40, (0.48, 0.84, 1.0)),
                 (16.0 * t, 0.0, a_base * 0.40, (0.48, 0.84, 1.0)),
-                (-30.0 * t, 0.0, a_base * 0.22, (0.32, 0.76, 1.0)),
-                (30.0 * t, 0.0, a_base * 0.22, (0.32, 0.76, 1.0)),
-                (0.0, 4.0 * t, a_base * 0.30, (0.80, 0.94, 1.0)),
-                (0.0, -4.0 * t, a_base * 0.30, (0.80, 0.94, 1.0)),
+                (-30.0 * t, 0.0, a_base * 0.24, (0.32, 0.78, 1.0)),
+                (30.0 * t, 0.0, a_base * 0.24, (0.32, 0.78, 1.0)),
+                (-52.0 * t, 0.0, a_base * 0.14, (0.18, 0.66, 1.0)),
+                (52.0 * t, 0.0, a_base * 0.14, (0.18, 0.66, 1.0)),
+                (0.0, 4.0 * t, a_base * 0.32, (0.80, 0.94, 1.0)),
+                (0.0, -4.0 * t, a_base * 0.32, (0.80, 0.94, 1.0)),
             ]
             for ox, oy, al, tint in offsets:
                 glColor4f(tint[0], tint[1], tint[2], al)
@@ -2439,6 +2567,27 @@ class AnamorphicBloom:
                 glTexCoord2f(1.0, 1.0); glVertex2f(width + ox, height + oy)
                 glTexCoord2f(0.0, 1.0); glVertex2f(ox, height + oy)
                 glEnd()
+
+            # Subtle IMAX anamorphic cinema edge vignette for high-contrast metallic depth
+            glDisable(GL_TEXTURE_2D)
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
+            vw = width * 0.16
+            vh = height * 0.16
+            va = 0.36
+            glBegin(GL_QUADS)
+            # Bottom edge
+            glColor4f(0.0, 0.008, 0.02, va); glVertex2f(0, 0); glVertex2f(width, 0)
+            glColor4f(0.0, 0.008, 0.02, 0.0); glVertex2f(width, vh); glVertex2f(0, vh)
+            # Top edge
+            glColor4f(0.0, 0.008, 0.02, 0.0); glVertex2f(0, height - vh); glVertex2f(width, height - vh)
+            glColor4f(0.0, 0.008, 0.02, va); glVertex2f(width, height); glVertex2f(0, height)
+            # Left edge
+            glColor4f(0.0, 0.008, 0.02, va); glVertex2f(0, 0); glVertex2f(0, height)
+            glColor4f(0.0, 0.008, 0.02, 0.0); glVertex2f(vw, height); glVertex2f(vw, 0)
+            # Right edge
+            glColor4f(0.0, 0.008, 0.02, 0.0); glVertex2f(width - vw, 0); glVertex2f(width - vw, height)
+            glColor4f(0.0, 0.008, 0.02, va); glVertex2f(width, height); glVertex2f(width, 0)
+            glEnd()
 
             glEnableClientState(GL_COLOR_ARRAY)
             glDisable(GL_TEXTURE_2D)
@@ -2558,7 +2707,7 @@ class StateHub:
 
             for cube_key in ("display_cubes", "screen_cubes"):
                 if cube_key in keys and isinstance(payload.get(cube_key), (int, float)):
-                    c.display_cubes = int(clamp(int(payload[cube_key]), 1, 12))
+                    c.display_cubes = int(clamp(int(payload[cube_key]), 1, 24))
                     changed = True
 
             if "display_scale" in keys and isinstance(payload.get("display_scale"), (int, float)):
@@ -2800,7 +2949,7 @@ class JarvisInternalApp:
         self.show_bloom = True
         self.auto_orbit = False
         self.show_folder_cubes = True
-        self.preferred_video_cubes = 8
+        self.preferred_video_cubes = 12
 
         self.cam_x = 0.0
         self.cam_y = 0.0
@@ -2905,12 +3054,13 @@ class JarvisInternalApp:
             if hit_cube is not None:
                 self.display.place_in_front_of(self.cam_x, self.cam_y, self.cam_z, self.rot_x, self.rot_y, dist=3.0)
                 if hit_cube.kind == "video":
-                    cubes_n = int(clamp(self.preferred_video_cubes, 4, 12))
+                    cubes_n = int(clamp(self.preferred_video_cubes, 4, 24))
                     self.gallery.set_expanded_file(hit_cube.file_path)
                     self.display.show_video(hit_cube.file_path, cubes=cubes_n, with_audio=True)
                 elif hit_cube.kind == "image":
+                    cubes_n = int(clamp(self.preferred_video_cubes, 4, 24))
                     self.gallery.set_expanded_file(hit_cube.file_path)
-                    self.display.show_image(hit_cube.file_path, cubes=4)
+                    self.display.show_image(hit_cube.file_path, cubes=cubes_n)
                 elif hit_cube.kind == "audio":
                     self.gallery.set_expanded_file(hit_cube.file_path)
                     self.display.show_text(
@@ -2968,7 +3118,7 @@ class JarvisInternalApp:
         if ctrl.display_scale is not None:
             self.display.scale = ctrl.display_scale
         if ctrl.display_cubes is not None:
-            self.preferred_video_cubes = int(clamp(ctrl.display_cubes, 4, 12))
+            self.preferred_video_cubes = int(clamp(ctrl.display_cubes, 4, 24))
             self.display.set_cube_count(ctrl.display_cubes)
 
         if ctrl.clear_display or ctrl.display_mode == "none":
@@ -3162,7 +3312,15 @@ class JarvisInternalApp:
                 glow_mul, bloom_preset = GLOW_LEVEL_PRESETS.get(self.glow_level, (1.10, 1.05))
                 eff_glow = glow_mul * self.internal_glow
                 if self.show_folder_cubes:
-                    self.gallery.draw(glow_mul=eff_glow, world=self.world, cam_x=self.cam_x, cam_y=self.cam_y, cam_z=self.cam_z)
+                    self.gallery.draw(
+                        glow_mul=eff_glow,
+                        world=self.world,
+                        cam_x=self.cam_x,
+                        cam_y=self.cam_y,
+                        cam_z=self.cam_z,
+                        rot_x=self.rot_x,
+                        rot_y=self.rot_y,
+                    )
 
                 self.display.draw(now_t, cpu_pct, eff_glow, self.glow_thickness)
 
