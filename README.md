@@ -2,6 +2,10 @@
 
 I make a lightweight Python + OpenGL 3D hologram visualizer built to run smoothly on everyday laptops and PC (tested on Intel i3). I started it as a single point cloud hologram script (`Jarvis_Like_3D.py`) and now grown into two standalone v1.0 engines, first exterior spherical hologram and an internal 3D cyberspace file explorer and both controllable live through JSON or UDP.
 
+| Jarvis Like 3D More Real | Jarvis Internal 3D | 
+| --- | --- |
+| ![](https://github.com/RaviKachhwaha/Jarvis-Like-3D/blob/main/docs/Jarvis_Like_3D_More_Real.png) | ![](https://github.com/RaviKachhwaha/Jarvis-Like-3D/blob/main/docs/jarvis_internal_3d.png) | 
+
 ## What's Inside
 
 ### 1. Exterior 3D Hologram (`Jarvis_Like_3D_More_Real.py` v1.0)
